@@ -110,6 +110,31 @@ describe("spawnClaude", () => {
     }
   });
 
+  it("disables the MCP idle timer for Pi tools without extending the wall-clock timeout", () => {
+    vi.stubEnv("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", undefined);
+    vi.stubEnv("MCP_TOOL_TIMEOUT", "4800000");
+    try {
+      spawnClaude("claude-opus-5-5", undefined, {
+        mcpConfigPath: "/pi-mcp.json",
+      });
+      const env = (spawn as any).mock.calls.at(-1)[2].env;
+      expect(env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT).toBe("0");
+      expect(env.MCP_TOOL_TIMEOUT).toBe("4800000");
+      expect(process.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT).toBeUndefined();
+
+      vi.stubEnv("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "120000");
+      spawnClaude("claude-opus-5-5", undefined, {
+        mcpConfigPath: "/pi-mcp.json",
+      });
+      expect(
+        (spawn as any).mock.calls.at(-1)[2].env
+          .CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT,
+      ).toBe("120000");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("spawns claude with all required CLI flags", () => {
     spawnClaude("claude-sonnet-4-5-20250929");
 
@@ -143,6 +168,36 @@ describe("spawnClaude", () => {
     const outputFormatIdx = args.indexOf("--output-format");
     expect(args[outputFormatIdx + 1]).toBe("stream-json");
   });
+
+  it.each([
+    ["none", "1", undefined, undefined, undefined],
+    ["short", undefined, "5m", undefined, "1"],
+    ["long", undefined, "1h", "1", undefined],
+    [undefined, "1", "inherited", "1", "1"],
+  ] as const)(
+    "maps %s retention only into the child environment",
+    (cacheRetention, disabled, ttl, long, short) => {
+      vi.stubEnv("DISABLE_PROMPT_CACHING", "1");
+      vi.stubEnv("CLAUDE_CODE_PROMPT_CACHE_TTL", "inherited");
+      vi.stubEnv("ENABLE_PROMPT_CACHING_1H", "1");
+      vi.stubEnv("FORCE_PROMPT_CACHING_5M", "1");
+      try {
+        spawnClaude("claude-sonnet-4-5-20250929", undefined, {
+          cacheRetention,
+        });
+        const { env } = (spawn as any).mock.calls[0][2];
+        expect([
+          env.DISABLE_PROMPT_CACHING,
+          env.CLAUDE_CODE_PROMPT_CACHE_TTL,
+          env.ENABLE_PROMPT_CACHING_1H,
+          env.FORCE_PROMPT_CACHING_5M,
+        ]).toEqual([disabled, ttl, long, short]);
+        expect(process.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe("inherited");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("sets stdio to pipe for stdin, stdout, and stderr", () => {
     spawnClaude("claude-sonnet-4-5-20250929");

@@ -204,6 +204,41 @@ describe("createEventBridge", () => {
       expect(calculateCost).toHaveBeenCalled();
     });
 
+    it("preserves one-hour cache writes after streamed cycles and terminal totals", () => {
+      const bridge = createEventBridge(stream as any, model as any);
+      bridge.handleEvent({
+        type: "message_start",
+        message: {
+          usage: {
+            cache_creation_input_tokens: 500,
+            cache_creation: { ephemeral_1h_input_tokens: 500 },
+          },
+        },
+      });
+      bridge.handleEvent({
+        type: "message_start",
+        message: {
+          usage: {
+            cache_creation_input_tokens: 200,
+            cache_creation: { ephemeral_1h_input_tokens: 100 },
+          },
+        },
+      });
+      bridge.handleEvent({
+        type: "message_delta",
+        usage: { cache_creation: { ephemeral_1h_input_tokens: 150 } },
+      });
+      bridge.applyResult({
+        type: "result",
+        subtype: "success",
+        usage: { cache_creation_input_tokens: 700 },
+      } as any);
+      expect(bridge.getOutput().usage).toMatchObject({
+        cacheWrite: 700,
+        cacheWrite1h: 650,
+      });
+    });
+
     it("defaults missing usage fields to 0", () => {
       const bridge = createEventBridge(stream as any, model as any);
       bridge.handleEvent({
@@ -946,7 +981,7 @@ describe("createEventBridge", () => {
       );
     });
 
-    it("ignores empty thinking_delta events (encrypted thinking)", () => {
+    it("keeps opaque signatures even when the CLI sends an empty plaintext delta", () => {
       const bridge = createBridgeWithStart();
 
       bridge.handleEvent({
@@ -968,35 +1003,71 @@ describe("createEventBridge", () => {
       });
       bridge.handleEvent({ type: "content_block_stop", index: 0 });
 
-      expect(bridge.getOutput().content).toHaveLength(0);
-      expect(stream.push).not.toHaveBeenCalledWith(
-        expect.objectContaining({ type: "thinking_start" }),
+      expect(bridge.getOutput().content).toEqual([
+        { type: "thinking", thinking: "", thinkingSignature: "s".repeat(392) },
+      ]);
+      expect(stream.push).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "thinking_start", contentIndex: 0 }),
+      );
+      expect(stream.push).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "thinking_end",
+          contentIndex: 0,
+          content: "",
+        }),
       );
     });
 
-    it("drops encrypted thinking blocks (signature, no plaintext)", () => {
+    it("preserves text, signature-only and redacted thinking in order, dropping genuinely empty blocks", () => {
       const bridge = createBridgeWithStart();
 
-      bridge.handleEvent({
-        type: "content_block_start",
-        index: 0,
-        content_block: { type: "thinking" },
-      });
-      bridge.handleEvent({
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "signature_delta", signature: "x".repeat(3096) },
-      });
-      bridge.handleEvent({ type: "content_block_stop", index: 0 });
-
-      // Nothing rendered: no thinking events, no empty content block.
-      expect(stream.push).not.toHaveBeenCalledWith(
-        expect.objectContaining({ type: "thinking_start" }),
-      );
-      expect(stream.push).not.toHaveBeenCalledWith(
-        expect.objectContaining({ type: "thinking_end" }),
-      );
-      expect(bridge.getOutput().content).toHaveLength(0);
+      for (const [index, content_block] of [
+        { type: "thinking", thinking: "reasoned", signature: "sig-text" },
+        { type: "thinking", signature: "sig-only" },
+        { type: "thinking" },
+        { type: "redacted_thinking", data: "opaque-redacted" },
+        { type: "text" },
+      ].entries()) {
+        bridge.handleEvent({
+          type: "content_block_start",
+          index,
+          content_block,
+        } as any);
+        if (index === 4)
+          bridge.handleEvent({
+            type: "content_block_delta",
+            index,
+            delta: { type: "text_delta", text: "answer" },
+          });
+        bridge.handleEvent({ type: "content_block_stop", index });
+      }
+      expect(bridge.getOutput().content).toEqual([
+        {
+          type: "thinking",
+          thinking: "reasoned",
+          thinkingSignature: "sig-text",
+        },
+        { type: "thinking", thinking: "", thinkingSignature: "sig-only" },
+        {
+          type: "thinking",
+          thinking: "[Reasoning redacted]",
+          thinkingSignature: "opaque-redacted",
+          redacted: true,
+        },
+        { type: "text", text: "answer" },
+      ]);
+      expect(
+        stream.events
+          .filter(
+            (e: any) => e.type === "thinking_start" || e.type === "thinking_end",
+          )
+          .map((e: any) => [e.type, e.contentIndex]),
+      ).toEqual([
+        ...[0, 1, 2].flatMap((i) => [
+          ["thinking_start", i],
+          ["thinking_end", i],
+        ]),
+      ]);
     });
 
     it("keeps a signature that arrives before the plaintext it belongs to", () => {
@@ -1028,16 +1099,11 @@ describe("createEventBridge", () => {
     it("keeps content indexes correct when a dropped block precedes real ones", () => {
       const bridge = createBridgeWithStart();
 
-      // Encrypted thinking at index 0 …
+      // A genuinely empty thinking block at index 0 …
       bridge.handleEvent({
         type: "content_block_start",
         index: 0,
         content_block: { type: "thinking" },
-      });
-      bridge.handleEvent({
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "signature_delta", signature: "sig" },
       });
       bridge.handleEvent({ type: "content_block_stop", index: 0 });
 

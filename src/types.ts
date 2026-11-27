@@ -154,8 +154,11 @@ export interface ClaudeApiEvent {
     usage?: ClaudeUsage;
   };
   content_block?: {
-    type: string; // "text", "tool_use", "thinking"
+    type: string; // "text", "tool_use", "thinking", "redacted_thinking"
     text?: string;
+    thinking?: string;
+    signature?: string;
+    data?: string;
     id?: string;
     name?: string;
     input?: string;
@@ -191,6 +194,4 @@ export interface TrackedContentBlock {
   cycle: number; // Which API call of the episode this block belongs to
   /** Position in output.content, or -1 while not materialized. */
   contentIndex: number;
-  /** signature_delta received before any plaintext (encrypted thinking). */
-  pendingSignature?: string;
 }

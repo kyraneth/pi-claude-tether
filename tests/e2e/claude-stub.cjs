@@ -23,7 +23,12 @@ if (args[0] === "auth" && args[1] === "status") {
   process.exit(0);
 }
 
-const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let stdoutBatch;
+const emit = (obj) => {
+  const row = JSON.stringify(obj) + "\n";
+  if (stdoutBatch) stdoutBatch.push(row);
+  else process.stdout.write(row);
+};
 
 // The e2e asserts which thinking flags pi's level turned into.
 if (process.env.CLAUDE_STUB_ARGV_FILE) {
@@ -34,10 +39,16 @@ if (process.env.CLAUDE_STUB_ARGV_FILE) {
 }
 
 let responded = false;
+const init = (session_id) => {
+  const config = args.includes("--mcp-config") ? JSON.parse(require("node:fs").readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")) : undefined;
+  const schema = config?.mcpServers["custom-tools"].args[1];
+  const tools = schema ? JSON.parse(require("node:fs").readFileSync(schema, "utf8")).map((tool) => `mcp__custom-tools__${tool.name}`) : [];
+  emit({ type: "system", subtype: "init", session_id, tools, mcp_servers: schema ? [{ name: "custom-tools", status: "connected" }] : [] });
+};
 const respond = () => {
   if (responded) return;
   responded = true;
-  emit({ type: "system", subtype: "init", session_id: "stub-session" });
+  init("stub-session");
   emit({
     type: "stream_event",
     event: {
@@ -79,7 +90,7 @@ const respond = () => {
 };
 
 /** One assistant cycle: message_start … message_stop, streaming `text`. */
-const cycle = (text) => {
+const cycle = (text, outputTokens = 3) => {
   emit({
     type: "stream_event",
     event: {
@@ -112,7 +123,7 @@ const cycle = (text) => {
     event: {
       type: "message_delta",
       delta: { stop_reason: "end_turn" },
-      usage: { output_tokens: 3 },
+      usage: { output_tokens: outputTokens },
     },
   });
   emit({ type: "stream_event", event: { type: "message_stop" } });
@@ -121,7 +132,7 @@ const cycle = (text) => {
 const respondFanout = () => {
   if (responded) return;
   responded = true;
-  emit({ type: "system", subtype: "init", session_id: "stub-session" });
+  init("stub-session");
 
   // The agent, and an auto-backgrounded Bash that is NOT one.
   emit({
@@ -185,6 +196,12 @@ const steerTrace = (kind, extra = {}) => {
 const answerSteer = () => {
   if (!handoffAnswered || !steerMessage || steerAnswered) return;
   steerAnswered = true;
+  if (process.env.CLAUDE_STUB_UNCONFIRMED_STEER) {
+    cycle("UNCONFIRMED-STEER-TEXT", 4);
+    emit({ type: "result", subtype: "success", num_turns: 1, result: "UNCONFIRMED-STEER-FALLBACK", usage: { input_tokens: 10, output_tokens: 4 } });
+    return;
+  }
+  stdoutBatch = [];
   cycle("STEER-OK");
   emit({
     type: "result",
@@ -193,6 +210,12 @@ const answerSteer = () => {
     num_turns: 2,
     usage: { input_tokens: 10, output_tokens: 6 },
   });
+  // The same stdout burst continues after the acknowledged steer completes,
+  // before Pi has written the follow-up. It cannot answer the follow-up.
+  cycle("DETACHED-STEER-TEXT");
+  emit({ type: "result", subtype: "success", num_turns: 1, result: "DETACHED-STEER-FALLBACK" });
+  process.stdout.write(stdoutBatch.join(""));
+  stdoutBatch = undefined;
 };
 const startSteer = () => {
   steerMode = true;
@@ -204,7 +227,7 @@ const startSteer = () => {
   const [, , socketPath, session, secretPath] =
     config.mcpServers["custom-tools"].args;
   steerTrace("spawn", { session });
-  emit({ type: "system", subtype: "init", session_id: session });
+  init(session);
   emit({
     type: "stream_event",
     event: { type: "message_start", message: { usage: { input_tokens: 5 } } },
@@ -313,7 +336,8 @@ process.stdin.on("data", (chunk) => {
           throw new Error("steer arrived inside the active tool turn");
         if (!msg.uuid || steerMessage)
           throw new Error("missing or duplicate steer UUID");
-        emit({ ...msg, isReplay: true });
+        if (!process.env.CLAUDE_STUB_UNCONFIRMED_STEER)
+          emit({ ...msg, isReplay: true });
         steerMessage = msg;
         steerTrace("steer");
         answerSteer();
@@ -330,6 +354,32 @@ process.stdin.on("data", (chunk) => {
           usage: { input_tokens: 5, output_tokens: 3 },
         });
       } else throw new Error("unexpected input/replay in steer stub");
+    } else if (line.includes("OPAQUE-THINKING-FIXTURE")) {
+      responded = true;
+      init("stub-session");
+      const frame = (event) => emit({ type: "stream_event", event });
+      frame({ type: "message_start", message: { usage: { input_tokens: 1 } } });
+      const blocks = [
+        { type: "thinking", thinking: "reasoned", signature: "sig-text" },
+        { type: "thinking" },
+        { type: "thinking" },
+        { type: "redacted_thinking", data: "opaque-redacted" },
+        { type: "text" },
+      ];
+      for (const [index, content_block] of blocks.entries()) {
+        frame({ type: "content_block_start", index, content_block });
+        if (index === 1) frame({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: "sig-only" } });
+        if (index === 4) frame({ type: "content_block_delta", index, delta: { type: "text_delta", text: "OPAQUE-OK" } });
+        frame({ type: "content_block_stop", index });
+      }
+      frame({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } });
+      frame({ type: "message_stop" });
+      process.stdout.write(JSON.stringify({type:"result",subtype:"success"}) + "\n", () => process.exit(0));
+    } else if (line.includes("TERMINAL-USAGE-FIXTURE")) {
+      responded = true;
+      init("stub-session");
+      const row = { type: "result", subtype: "error_during_execution", is_error: true, result: "Terminal fixture diagnostic", usage: { input_tokens: 41, output_tokens: 7, cache_read_input_tokens: 12, cache_creation_input_tokens: 3 } };
+      process.stdout.write(JSON.stringify(row) + "\n", () => process.exit(0));
     } else if (line.includes("fanout")) respondFanout();
     else respond();
   }

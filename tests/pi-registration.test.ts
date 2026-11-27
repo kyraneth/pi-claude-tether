@@ -13,7 +13,8 @@ vi.mock("../src/handoff-broker", () => ({
 vi.mock("../src/mcp-config", () => ({
   writeSchemaFile: vi.fn(() => ({
     schemaPath: "schema",
-    version: 1,
+    digest: "catalog-a",
+    toolNames: ["read"],
     changed: false,
   })),
   cleanupMcpConfigFiles: vi.fn(),
@@ -73,8 +74,10 @@ describe("pi ownership at registration", () => {
     stream({}, { systemPrompt: "pi", messages: [], tools: [] }, {});
     const secondPrepare =
       vi.mocked(streamViaCli).mock.calls[1][2]?.prepareMcpConfig;
-    await secondPrepare?.({ systemPrompt: "pi", messages: [], tools: [] });
-    expect(writeSchemaFile).toHaveBeenLastCalledWith([]);
+    expect(
+      await secondPrepare?.({ systemPrompt: "pi", messages: [], tools: [] }),
+    ).toBeUndefined();
+    expect(writeSchemaFile).toHaveBeenCalledTimes(1);
     expect(pi.getAllTools).not.toHaveBeenCalled();
     expect(streamViaCli).toHaveBeenCalledTimes(2);
     for (const event of [
@@ -91,6 +94,40 @@ describe("pi ownership at registration", () => {
     expect(
       setStatus.mock.calls.some(([key]) => key === "claude-subagents"),
     ).toBe(false);
+  });
+
+  it("publishes concise rate limits, deduplicates display text, and clears on recovery", async () => {
+    const handlers = new Map<string, any>();
+    const pi = {
+      on: (event: string, fn: any) => handlers.set(event, fn),
+      registerProvider: vi.fn(),
+      registerCommand: vi.fn(),
+    };
+    register(pi as any);
+    const setStatus = vi.fn();
+    await handlers.get("session_start")({}, { ui: { setStatus } });
+    pi.registerProvider.mock.calls[0][1].streamSimple(
+      {},
+      { systemPrompt: "pi", messages: [], tools: [] },
+      {},
+    );
+    const push = vi.mocked(streamViaCli).mock.calls[0][2]!.onRateLimit!;
+    const rate = {
+      status: "allowed",
+      rateLimitType: "five_hour",
+      resetsAt: 1795306200,
+      overageStatus: "rejected",
+    };
+    push(rate, "default");
+    expect(setStatus).not.toHaveBeenCalled();
+    const rejected = { ...rate, status: "rejected" };
+    push(rejected, "b");
+    push({ ...rejected, utilization: 1.1 }, "b");
+    expect(setStatus.mock.calls).toEqual([
+      ["claude-rate-limit", "Claude b · 5h limited · resets 11-22 00:10 UTC"],
+    ]);
+    push(rate, "b");
+    expect(setStatus).toHaveBeenLastCalledWith("claude-rate-limit", undefined);
   });
 
   it("declares the prompt-cache lifetime and the warm decline for its provider", async () => {

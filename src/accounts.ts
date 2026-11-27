@@ -40,6 +40,7 @@ import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { packageDataDir, packageLeaf } from "./data-dir.js";
 import { addStartupNotice } from "./startup-notices.js";
+import { RequestLedger } from "./request-ledger.js";
 import { stateDir } from "./session-map.js";
 
 export interface AccountDeclaration {
@@ -102,7 +103,7 @@ export function migrateAccountsStore(): void {
     return;
   }
   unlinkSync(from);
-  addStartupNotice(`Moved Claude account settings from ${from} to ${to}.`);
+  RequestLedger.accountStoreMigrated();
 }
 
 /**

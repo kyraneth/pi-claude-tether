@@ -27,16 +27,19 @@ import {
 
 import {
   spawnClaude,
+  DEFAULT_MCP_TOOL_TIMEOUT_MS,
   verifyContextCli,
   captureStderr,
-  forceKillProcess,
   registerProcess,
   cleanupSystemPromptFile,
   sendInterrupt,
 } from "./process-manager.js";
 import { createEventBridge } from "./event-bridge.js";
 import type { ClaudeModelUsage, ClaudeUsage } from "./types.js";
-import { resolveCliThinking } from "./thinking-config.js";
+import {
+  resolveCliGeneration,
+  usesAdaptiveThinking,
+} from "./thinking-config.js";
 import { isHandoffClaudeTool, mapClaudeToolNameToPi } from "./tool-mapping.js";
 import { assertNoLegacySession } from "./session-map.js";
 import { writeSessionMcpConfig, removeSessionMcpConfig } from "./mcp-config.js";
@@ -48,6 +51,7 @@ import {
   addUsage,
   subUsage,
   maxUsage,
+  INTERRUPT_GRACE_MS,
   ZERO_USAGE,
   type Usage4,
   type EpisodeSink,
@@ -79,7 +83,9 @@ const SIGNATURE_FIELDS = [
   "cwd",
   "mcpConfigPath",
   "schemaPath",
-  "toolSchemaVersion",
+  "toolSchemaDigest",
+  "maxOutputTokens",
+  "cacheRetention",
   "handoffSocket",
   "allowHandoff",
   "settings",
@@ -118,17 +124,8 @@ import {
   piContext as normalizePiContext,
   historyHash,
   replayPiMessages,
+  summarizeReimportDegradation,
 } from "./pi-context.js";
-
-/**
- * Inactivity timeout. CLI-side tool executions (web search, user MCP
- * servers, sub-agents) can be silent on stdout for minutes, so the default
- * is generous and overridable via PI_CLAUDE_TETHER_TIMEOUT_MS.
- */
-const INACTIVITY_TIMEOUT_MS =
-  Number(process.env.PI_CLAUDE_TETHER_TIMEOUT_MS) > 0
-    ? Number(process.env.PI_CLAUDE_TETHER_TIMEOUT_MS)
-    : 300_000;
 
 /** Empty CLI result boundaries cannot acknowledge a submitted Pi user turn. */
 
@@ -154,15 +151,14 @@ function keepaliveMs(cli: CliProcess): number {
 }
 
 /**
- * Ceiling on a process blocked in a proxied handoff with no pi call coming
- * back (pi aborted the tool, crashed, or moved on). Sub-agent handoffs run
- * for a long time legitimately, so this is generous; the process is
- * interrupted and retired when it fires.
+ * Bound a parked handoff by the same default budget as the CLI MCP call.
+ * An explicit shorter park still interrupts and retires the CLI without
+ * stopping Pi's tool.
  */
 const HANDOFF_WAIT_MS =
   Number(process.env.PI_CLAUDE_TETHER_HANDOFF_WAIT_MS) > 0
     ? Number(process.env.PI_CLAUDE_TETHER_HANDOFF_WAIT_MS)
-    : 1_800_000;
+    : DEFAULT_MCP_TOOL_TIMEOUT_MS;
 
 /** Kill switch for the proxied handoff (falls back to interrupt-and-reimport). */
 function handoffProxyAllowed(): boolean {
@@ -172,16 +168,29 @@ function handoffProxyAllowed(): boolean {
 // Response-hook replay must not register an MCP tool-use twice, even when
 // held frames move to the next episode. Weak references do not retain history.
 const observedHandoffFrames = new WeakSet<object>();
+const observedProviderFrames = new WeakSet<object>();
+const MISSING_CLI_WIRE_EVENTS = Object.freeze([
+  "http_status",
+  "http_headers",
+  "sse_ping",
+  "subagent_frames",
+]);
+type EpisodeFrame = Parameters<EpisodeSink["onMessage"]>[0];
 
-export function isResponseBoundaryFrame(
-  msg: { type?: string; subtype?: string },
-  reused: boolean,
-): boolean {
-  // A fresh process acknowledges initialization. A parked process already
-  // acknowledged it on an earlier turn and emits only new body frames.
+function isErrorResult(r: any): boolean {
   return (
-    (msg.type === "system" && msg.subtype === "init") ||
-    (reused && (msg.type === "stream_event" || msg.type === "result"))
+    r.subtype !== "success" ||
+    r.is_error === true ||
+    typeof r.error === "string" ||
+    (Array.isArray(r.errors) && r.errors.length > 0)
+  );
+}
+
+export function isResponseBoundaryFrame(msg: any, initSeen: boolean): boolean {
+  return (
+    initSeen &&
+    ((msg.type === "stream_event" && !msg.parent_tool_use_id) ||
+      (msg.type === "result" && !isErrorResult(msg)))
   );
 }
 
@@ -197,8 +206,9 @@ type StreamViaCLiOptions = SimpleStreamOptions & {
    */
   mcpConfig?: {
     schemaPath: string;
-    /** Bumped whenever the schema file is rewritten. */
-    version: number;
+    digest: string;
+    /** Names from the tether-staged catalog, not an opaque host config. */
+    toolNames?: string[];
     /** Handoff socket path, or a promise of one (the broker starts lazily). */
     handoffSocket?: string | Promise<string | undefined>;
   };
@@ -210,6 +220,7 @@ type StreamViaCLiOptions = SimpleStreamOptions & {
   }) => Promise<StreamViaCLiOptions["mcpConfig"]>;
   /** Called with account rate-limit state as the CLI reports it. */
   onRateLimit?: (info: Record<string, unknown>, account?: string) => void;
+  onNotice?: (message: string) => void;
 };
 
 /**
@@ -379,11 +390,22 @@ export function streamViaCli(
   let replayContextTokens = 0;
   const lifecycleRevision = getCliLifecycleRevision();
   let payloadPrepared = false;
+  let budgetThinkingDisclosed = false;
+  const disclose = (message: string) => {
+    try {
+      if (options?.onNotice) options.onNotice(message);
+      else console.warn(message);
+    } catch {
+      console.warn(message);
+    }
+  };
   let effectiveMcpConfig: StreamViaCLiOptions["mcpConfig"];
   const invalidated = () => lifecycleRevision !== getCliLifecycleRevision();
   const cancelled = () => !!options?.signal?.aborted || invalidated();
   // pi 0.86+ sends its prompt and tools as system messages and leaves
   // systemPrompt empty. Both policies read the current ones from there.
+  let generationContext = context;
+  let declarationMessages = context.messages;
   context = normalizePiContext(context);
   function applyReplayUsage(
     target: ReturnType<typeof createEventBridge>,
@@ -446,7 +468,13 @@ export function streamViaCli(
     let accountFailover = false;
     // Subscription-limit rejection reported by the CLI this attempt. Only a
     // zero-output failure may fail over; anything emitted keeps today's failure.
-    let rejectedResetsAt: number | undefined;
+    let rejectedRateLimit:
+      | {
+          resetsAt?: number;
+          rateLimitType?: string;
+          overageDisabledReason?: string;
+        }
+      | undefined;
     // Whether the CLI reported overage billing this attempt (usage-credit
     // guard). Independent of the rejection above: even a successful turn
     // billed to overage fails unless opted in.
@@ -454,25 +482,26 @@ export function streamViaCli(
     // Latest rate-limit state observed this attempt, forwarded to Pi's
     // after_provider_response as anthropic-ratelimit-unified-* headers.
     let latestRateLimitInfo: Record<string, unknown> | undefined;
-    /**
-     * Record a rejected window's resetsAt. Separated so the early-failure
-     * path can see queued rate-limit state before deciding the failure:
-     * the response queue holds frames until pi's response hook settles, but
-     * an error result jumps it (below), and a rejection reported before
-     * that result must still be visible to the failover check.
-     */
+    /** Rejection is authoritative even when the CLI omits the reset time. */
     function noteRateLimit(info: unknown): void {
       const rate = info as any;
       if (rate && typeof rate === "object") {
         if (rate.status === "rejected") {
-          // A rejected window is the failover signal, but only when the
-          // turn then fails having emitted nothing (checked at result).
-          if (
-            typeof rate.resetsAt === "number" &&
-            Number.isFinite(rate.resetsAt)
-          ) {
-            rejectedResetsAt = rate.resetsAt;
-          }
+          rejectedRateLimit = {
+            resetsAt:
+              typeof rate.resetsAt === "number" &&
+              Number.isFinite(new Date(rate.resetsAt * 1000).getTime())
+                ? rate.resetsAt
+                : undefined,
+            rateLimitType:
+              typeof rate.rateLimitType === "string"
+                ? rate.rateLimitType
+                : undefined,
+            overageDisabledReason:
+              typeof rate.overageDisabledReason === "string"
+                ? rate.overageDisabledReason
+                : undefined,
+          };
         }
         // Overage billing is the usage-credit guard signal, evaluated at
         // result time for error and success results alike.
@@ -545,12 +574,34 @@ export function streamViaCli(
             throw new Error(
               "before_provider_request returned an invalid prompt, messages or tools",
             );
-          context = {
+          if (payload.messages.some((message) => message?.role === "system"))
+            declarationMessages = payload.messages;
+          generationContext = {
             systemPrompt: (payload.systemPrompt ?? payload.system) as
               string | undefined,
             messages: payload.messages,
             tools: payload.tools as any[] | undefined,
           };
+          context = normalizePiContext(generationContext);
+        }
+        const samplingTools = [...new Set<string>(context.tools?.filter((tool: any) => {
+          const sampling = tool?.constrainedSampling;
+          return sampling?.type === "grammar" ||
+            (sampling?.type === "json_schema" &&
+              (sampling.strict === "require" || sampling.strict === "prefer"));
+        }).map((tool: any) => tool.name))].sort();
+        if (samplingTools.length) {
+          const strict = process.env.PI_CLAUDE_TETHER_STRICT === "1";
+          RequestLedger.toolSamplingDegradation({
+            piSessionId,
+            requestedModel: model.id,
+            tools: samplingTools,
+            outcome: strict ? "refuse" : "proceed",
+          });
+          if (strict)
+            throw new Error(
+              `PI_CLAUDE_TETHER_STRICT=1: Claude Code's MCP bridge cannot enforce constrained sampling for tools: ${samplingTools.join(", ")}. Pi still validates tool arguments before execution.`,
+            );
         }
         effectiveMcpConfig = options?.prepareMcpConfig
           ? await options.prepareMcpConfig(context)
@@ -562,18 +613,40 @@ export function streamViaCli(
       const messages = context.messages as any[];
       const stale = cliSessionIsStale(messages);
       let delta = deltaMessages(messages);
-      const thinking = resolveCliThinking(
+      const { thinking, maxOutputTokens, budgetThinkingOmitted } = resolveCliGeneration(
         model,
+        generationContext,
         options?.reasoning,
         options?.thinkingBudgets,
+        options?.maxTokens,
       );
+      if (budgetThinkingOmitted && !budgetThinkingDisclosed) {
+        const strict = process.env.PI_CLAUDE_TETHER_STRICT === "1";
+        RequestLedger.budgetThinkingDegradation({
+          piSessionId,
+          requestedModel: model.id,
+          requestedEffort: options?.reasoning,
+          maxOutputTokens,
+          outcome: strict ? "refuse" : "proceed",
+        });
+        const message =
+          `Claude Code cannot fit the requested budget thinking and answer in the available output room. Keeping the output ceiling (${maxOutputTokens}) without the requested thinking budget.`;
+        if (strict) throw new Error(`PI_CLAUDE_TETHER_STRICT=1: ${message}`);
+        disclose(message);
+        budgetThinkingDisclosed = true;
+      }
 
+      const cacheRetention = options?.cacheRetention;
+      const cacheIsolated = cacheRetention === "none";
       const handoffSocketPath = mcpConfig?.handoffSocket
         ? await mcpConfig.handoffSocket
         : undefined;
       // The proxy needs a pi session to route the continuation back to.
       const allowHandoff =
-        handoffProxyAllowed() && !!piSessionId && !!handoffSocketPath;
+        !cacheIsolated &&
+        handoffProxyAllowed() &&
+        !!piSessionId &&
+        !!handoffSocketPath;
       // Thinking is deliberately absent: a live process takes a new level
       // through control requests (step 1), so changing it mid-session no
       // longer costs a respawn and a full-history replay.
@@ -590,7 +663,9 @@ export function streamViaCli(
         cwd,
         options?.mcpConfigPath ?? null,
         mcpConfig?.schemaPath ?? null,
-        mcpConfig?.version ?? null,
+        mcpConfig?.digest ?? null,
+        maxOutputTokens ?? null,
+        cacheRetention ?? "default",
         handoffSocketPath ?? null,
         allowHandoff,
         process.env.PI_CLAUDE_TETHER_SETTINGS ?? null,
@@ -611,11 +686,12 @@ export function streamViaCli(
         ? ["forceFullReplay"]
         : stale
           ? ["staleHistory"]
-          : lastRetirementCause(piSessionId);
+          : lastRetirementCause(cacheIsolated ? undefined : piSessionId);
       let thinkingChangeFailed = false;
-      const parkedCli = piSessionId
-        ? takeParkedCliProcess(piSessionId)
-        : undefined;
+      const parkedCli =
+        piSessionId && !cacheIsolated
+          ? takeParkedCliProcess(piSessionId)
+          : undefined;
       if (parkedCli) {
         const checkpoint = parkedCli.piHistory;
         const historyMatches =
@@ -665,7 +741,7 @@ export function streamViaCli(
             }
           } else if (
             delta.every((m) => m?.role === "user") &&
-            (userMessages.length > 0 || parkedCli.recoverableFailure?.retry)
+            userMessages.length > 0
           ) {
             mode = "turn";
           }
@@ -753,6 +829,8 @@ export function streamViaCli(
           cwd,
           signal: options?.signal,
           thinking,
+          maxOutputTokens,
+          cacheRetention,
           mcpConfigPath,
           newSessionId: newCliId,
           claudeConfigDir: spawnConfigDir,
@@ -767,6 +845,7 @@ export function streamViaCli(
           allowHandoff,
           getStderr,
           thinking,
+          onNotice: options?.onNotice,
           ledger: new RequestLedger({
             piSessionId,
             cliSessionId,
@@ -775,6 +854,21 @@ export function streamViaCli(
             spawnCause,
             systemPromptBytes: Buffer.byteLength(systemPrompt ?? "", "utf8"),
             toolSchemaBytes: schemaBytes(mcpConfig?.schemaPath),
+            requestedCacheRetention: cacheRetention ?? "default",
+            reimportDegradation: summarizeReimportDegradation(
+              messages,
+              declarationMessages,
+            ),
+            initToolInventoryScope:
+              options?.mcpConfigPath || !mcpConfig?.toolNames?.length
+                ? undefined
+                : "names-and-connection-not-wire-schemas",
+            unforwardedPreferredStrictTools:
+              context.tools?.filter(
+                (tool: any) =>
+                  tool?.constrainedSampling?.type === "json_schema" &&
+                  tool.constrainedSampling.strict === "prefer",
+              ).length ?? 0,
             account: accountLabel(attemptAccount),
           }),
         });
@@ -800,10 +894,16 @@ export function streamViaCli(
         },
         model,
       );
-      // Both unpublished gates belong to this episode. Metadata may be billed
-      // without accepting a body or waiting for the gate to open.
+      if (usesAdaptiveThinking(model) && live.thinking.kind === "enabled")
+        bridge.getOutput().providerThinkingLevel = live.thinking.effort;
+      // Unpublished gates belong to this episode. Usage can be accounted
+      // without accepting the body or waiting for a gate to open.
       const responseQueue: any[] = [];
       const receiptQueue: any[] = [];
+      const steerQueue: any[] = [];
+      const observerQueue: EpisodeFrame[] = [];
+      const providerObserver = options?.onProviderStreamEvent;
+      let observingFrames = false;
       // Usage earlier episodes of this CLI turn already handed to pi. The
       // result's cumulative figures are reduced by this so the turn is billed
       // once across its episodes.
@@ -822,6 +922,7 @@ export function streamViaCli(
       // Guard against double stream.end() and double error events.
       let streamEnded = false;
       let finished = false;
+      let abortDrainTimer: ReturnType<typeof setTimeout> | undefined;
       let malformedRetirementError: string | undefined;
       let resolveFinished!: () => void;
       const finishedPromise = new Promise<void>((r) => (resolveFinished = r));
@@ -830,8 +931,8 @@ export function streamViaCli(
       function finishEpisode() {
         if (finished) return;
         finished = true;
+        clearTimeout(abortDrainTimer);
         live.ledger?.endEpisode();
-        clearTimeout(inactivityTimer);
         live.detach();
         resolveFinished();
       }
@@ -865,20 +966,15 @@ export function streamViaCli(
         aborted ||= cancelled();
         streamEnded = true;
         accountUnpublished([
+          ...observerQueue.splice(0),
           ...responseQueue.splice(0),
           ...receiptQueue.splice(0),
+          ...steerQueue.splice(0),
         ]);
         applyReplayUsage(bridge);
         const output = bridge.getOutput();
-        const errorMessage = {
-          ...output,
-          content: output.content?.length
-            ? output.content
-            : [{ type: "text" as const, text: `Error: ${errMsg}` }],
-          stopReason: "stop" as const,
-        };
         const failedAssistant = {
-          ...errorMessage,
+          ...output,
           stopReason: aborted ? ("aborted" as const) : ("error" as const),
           errorMessage: errMsg,
         };
@@ -894,7 +990,6 @@ export function streamViaCli(
           };
           live.recoverableFailure = {
             hash: historyHash([failedAssistant]),
-            retry: !aborted,
           };
         }
         stream.push({
@@ -930,6 +1025,10 @@ export function streamViaCli(
       /** Keep the process for the session's next call, or end it. */
       function releaseProcess(reason: "turn-end" | "handoff") {
         if (!live.alive || live.retired) return;
+        if (cacheIsolated) {
+          void live.retire(["cache_retention_none"]);
+          return;
+        }
         if (!piSessionId) {
           void live.retire(["noPiSession"]);
           return;
@@ -970,22 +1069,6 @@ export function streamViaCli(
           ]);
       }
 
-      // Inactivity timeout: kill subprocess if no stdout for INACTIVITY_TIMEOUT_MS
-      let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
-
-      function resetInactivityTimer() {
-        if (inactivityTimer !== undefined) clearTimeout(inactivityTimer);
-        inactivityTimer = setTimeout(() => {
-          if (finished || malformedHandoff) return;
-          live.expectedExitReason = ["inactivity"];
-          forceKillProcess(proc);
-          endStreamWithError(
-            `Claude CLI subprocess timed out: no output for ${INACTIVITY_TIMEOUT_MS / 1000} seconds`,
-            "inactivity",
-          );
-        }, INACTIVITY_TIMEOUT_MS);
-      }
-
       // Drain an interrupt result before reusing the process. A Pi-owned
       // process is not disposable just because its caller cancelled a turn.
       if (options?.signal) {
@@ -997,7 +1080,13 @@ export function streamViaCli(
             return;
           }
           sendInterrupt(proc);
-          return;
+          // A CLI ignoring Stop must not strand Pi. Only user cancellation
+          // starts this wait, using the process owner's existing interrupt grace.
+          abortDrainTimer = setTimeout(
+            () => endStreamWithError("Request aborted", "abort"),
+            INTERRUPT_GRACE_MS,
+          );
+          abortDrainTimer.unref?.();
         };
 
         if (options.signal.aborted) abortHandler();
@@ -1026,12 +1115,11 @@ export function streamViaCli(
         );
       }
 
-      /** Bill this episode from a `result`, net of what the turn already reported. */
-      function applyResultUsage(
-        r: any,
-        target = bridge,
-        includeBody = !selfInterrupted,
-      ) {
+      const accountedResults = new WeakSet<object>();
+      /** Account one terminal envelope once, without accepting its answer body. */
+      function applyResultUsage(r: any) {
+        if (accountedResults.has(r)) return;
+        accountedResults.add(r);
         const processTotals = sumModelUsage(r.modelUsage);
         let turnDelta: Usage4;
         if (processTotals) {
@@ -1042,17 +1130,16 @@ export function streamViaCli(
           turnDelta = usage4(r.usage);
         }
         episodeResultTotals = addUsage(episodeResultTotals, turnDelta);
-        const own = bridgeUsage4(target.getOutput());
+        const own = bridgeUsage4(bridge.getOutput());
         const billed = maxUsage(
           subUsage(episodeResultTotals, turnReportedBefore),
           own,
         );
-        target.applyResult({
+        bridge.applyResult({
           ...r,
-          // Accounting-only drainage and interruption never publish prose.
-          result: includeBody ? r.result : undefined,
+          result: undefined,
           modelUsage: undefined,
-          usage: billed,
+          usage: { ...billed, cache_creation: r.usage?.cache_creation },
         });
       }
 
@@ -1069,8 +1156,7 @@ export function streamViaCli(
               )
             )
               bridge.handleEvent(msg.event);
-            else if (msg.type === "result")
-              applyResultUsage(msg, bridge, false);
+            else if (msg.type === "result") applyResultUsage(msg);
           }
         } finally {
           publishEvents = true;
@@ -1084,8 +1170,24 @@ export function streamViaCli(
       // bodies/completion can escape. Receipt confirmation still runs at ingress.
       let handoffDeliveryPending = mode === "handoff";
       let awaitingTurnWrite = mode === "turn";
-      // Preserve pre-write provenance through the asynchronous response hook.
-      const beforeTurnWrite = new WeakSet<object>();
+      function forwardRateLimit(info: any): void {
+        if (!info || typeof info !== "object") return;
+        noteRateLimit(info);
+        try {
+          const label = accountLabel(attemptAccount);
+          if (label === undefined) options?.onRateLimit?.(info);
+          else options?.onRateLimit?.(info, label);
+        } catch {
+          /* a status push must never break a turn */
+        }
+      }
+      const expectedTools = options?.mcpConfigPath
+        ? []
+        : (mcpConfig?.toolNames ?? []).map(
+            (name) => `mcp__custom-tools__${name}`,
+          );
+      let initSeen = mode !== "spawn";
+      let inventoryVerified = initSeen || !expectedTools.length;
       let responseReady = !options?.onResponse;
       let responsePending = false;
       let pendingClose: number | null | undefined;
@@ -1106,7 +1208,7 @@ export function streamViaCli(
             return;
           }
           if (recoverReceiptMismatch()) return;
-          if (responsePending && !responseReady) {
+          if ((responsePending && !responseReady) || observingFrames) {
             pendingClose = code;
             return;
           }
@@ -1143,7 +1245,6 @@ export function streamViaCli(
             msg.type !== "rate_limit_event" &&
             msg.type !== "control_request"
           ) {
-            resetInactivityTimer();
             receiptQueue.push(msg);
             // A terminal envelope cannot establish a missing receipt. Preserve
             // the existing missing-receipt failure rather than waiting forever.
@@ -1154,10 +1255,102 @@ export function streamViaCli(
               );
             return;
           }
-          if (awaitingTurnWrite) beforeTurnWrite.add(msg);
-          // Reset inactivity timer on each line of output, even while a
-          // response observer is asynchronously inspecting initialization.
-          resetInactivityTimer();
+          // Frames delivered on attach or before the next user write belong
+          // to the parked process, not to this episode. Their usage is in the
+          // ledger; only advance the baseline for cumulative result counters.
+          if (awaitingTurnWrite) {
+            if (msg.type === "rate_limit_event") {
+              forwardRateLimit((msg as any).rate_limit_info);
+            } else if (msg.type === "result") {
+              const totals = sumModelUsage((msg as any).modelUsage);
+              if (totals) live.lastProcessTotals = totals;
+            }
+            return;
+          }
+          if (!inventoryVerified) {
+            const frame = msg as any;
+            if (frame.type === "system" && frame.subtype === "init") {
+              const advertised = new Set(
+                Array.isArray(frame.tools) ? frame.tools : [],
+              );
+              const missing = expectedTools.filter(
+                (name) => !advertised.has(name),
+              );
+              const server = Array.isArray(frame.mcp_servers)
+                ? frame.mcp_servers.find(
+                    (entry: any) => entry?.name === "custom-tools",
+                  )
+                : undefined;
+              const serverUnavailable =
+                Array.isArray(frame.mcp_servers) &&
+                (!server ||
+                  (server.status !== undefined &&
+                    server.status !== "connected"));
+              if (missing.length || serverUnavailable) {
+                const details = [
+                  missing.length ? `missing tools: ${missing.join(", ")}` : "",
+                  serverUnavailable
+                    ? `custom-tools server not connected (${server?.status ?? "not advertised"})`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("; ");
+                endStreamWithError(
+                  `Claude CLI tool inventory mismatch: ${details}`,
+                  "init_tool_inventory_mismatch",
+                );
+                return;
+              }
+              inventoryVerified = true;
+            } else if (
+              frame.type === "stream_event" ||
+              (frame.type === "result" &&
+                !frame.is_error &&
+                frame.subtype === "success")
+            ) {
+              accountUnpublished([msg]);
+              endStreamWithError(
+                "Claude CLI responded before verifying the MCP tool inventory",
+                "init_tool_inventory_mismatch",
+              );
+              return;
+            }
+          }
+          if ((msg as any).type === "system" && (msg as any).subtype === "init")
+            initSeen = true;
+          if (msg.type === "rate_limit_event") {
+            forwardRateLimit((msg as any).rate_limit_info);
+            return;
+          }
+          // The stdin write does not prove the steer was consumed. An echo
+          // clears the pending UUIDs at ingress; the result can also confirm.
+          if (live.hasPendingSteers) {
+            if (msg.type === "result") {
+              const status = live.confirmSteers(msg);
+              if (status !== "confirmed") {
+                accountUnpublished(steerQueue.splice(0));
+                applyResultUsage(msg);
+                if (aborted) endStreamWithError("Request aborted", "abort");
+                else if (status === "pending") live.resumeTurn();
+                else
+                  endStreamWithError(
+                    "Claude CLI ended before confirming the queued steer",
+                    "steer_unconfirmed",
+                  );
+                return;
+              }
+            } else if (msg.type !== "control_request") {
+              steerQueue.push(msg);
+              return;
+            }
+          }
+          if (!live.hasPendingSteers && steerQueue.length) {
+            for (const frame of steerQueue.splice(0)) {
+              if (finished) break;
+              sink.onMessage(frame);
+            }
+            if (finished) return;
+          }
           // MCP calls can arrive while the response observer is pending. Keep
           // transport bookkeeping current, but publish no body before it settles.
           if (
@@ -1167,12 +1360,7 @@ export function streamViaCli(
             msg.event.content_block?.type === "tool_use"
           ) {
             const { id, name } = msg.event.content_block;
-            if (
-              name &&
-              isHandoffClaudeTool(name) &&
-              !beforeTurnWrite.has(msg)
-            ) {
-              if (responseReady) sawHandoffTool = true;
+            if (name && isHandoffClaudeTool(name)) {
               if (id && !observedHandoffFrames.has(msg)) {
                 observedHandoffFrames.add(msg);
                 live.noteHandoffToolUse(id, mapClaudeToolNameToPi(name));
@@ -1180,55 +1368,30 @@ export function streamViaCli(
             }
           }
           if (!responseReady) {
-            // An early failure has no validated response to announce; preserve
-            // its actual CLI diagnostic. A result after init (or from a warm
-            // process) must instead wait behind the observer like body frames.
-            if (
-              msg.type === "result" &&
-              !responsePending &&
-              (mode === "spawn" ||
-                (msg as any).is_error ||
-                (msg as any).subtype !== "success")
-            ) {
-              const r = msg as any;
-              if (r.is_error || r.subtype !== "success") {
+            // A terminal failure before any upstream response carries no HTTP
+            // success boundary. Keep its diagnostic without calling the hook.
+            if (msg.type === "result" && !responsePending) {
+              if (isErrorResult(msg)) {
                 responseReady = true;
-                // The failure jumps the response queue. A rejected window
-                // reported before this result is still the failover signal:
-                // lift it out before deciding, leaving other queued frames
-                // exactly where the response hook left them.
-                for (let i = responseQueue.length - 1; i >= 0; i--) {
-                  if (responseQueue[i]?.type === "rate_limit_event") {
-                    noteRateLimit(responseQueue[i].rate_limit_info);
-                    responseQueue.splice(i, 1);
-                  }
-                }
                 sink.onMessage(msg);
-              } else {
+                return;
+              }
+              if (!initSeen) {
+                accountUnpublished([msg]);
                 endStreamWithError(
                   "Claude CLI returned success without a validated initialization",
                 );
+                return;
               }
-              return;
             }
             responseQueue.push(msg);
-            if (
-              !responsePending &&
-              isResponseBoundaryFrame(msg as any, mode !== "spawn")
-            ) {
+            if (!responsePending && isResponseBoundaryFrame(msg, initSeen)) {
               responsePending = true;
               Promise.resolve()
                 .then(() => {
-                  // The CLI reports turn rate-limit state right after init,
-                  // ahead of the frames this hook gates: lift it out first
-                  // so the headers below carry the turn's actual state.
-                  // Gating is unchanged — onResponse is still awaited
-                  // before the drain below.
-                  for (const frame of responseQueue) {
-                    if (frame?.type === "rate_limit_event") {
-                      noteRateLimit(frame.rate_limit_info);
-                    }
-                  }
+                  if (finished) return;
+                  // Pi requires a numeric status. An observed response is
+                  // represented as success; the CLI exposes no raw HTTP code.
                   return options!.onResponse!(
                     {
                       status: 200,
@@ -1262,336 +1425,368 @@ export function streamViaCli(
             return;
           }
 
-          if (live.retired) selfInterrupted = true;
-          if (msg.type === "stream_event") {
-            // Only forward top-level events to pi's event bridge.
-            // Sub-agent events (parent_tool_use_id !== null) are internal to the CLI.
-            const isTopLevel = !(msg as any).parent_tool_use_id;
-            if (isTopLevel) {
-              // Interruption suppresses bodies, never already observed billing.
-              if (selfInterrupted) accountUnpublished([msg]);
-              else bridge.handleEvent(msg.event);
-            }
-
-            if (
-              isTopLevel &&
-              msg.event.type === "message_stop" &&
-              sawHandoffTool &&
-              !selfInterrupted
-            ) {
-              // Syntactically invalid JSON cannot become tools/call. Keep
-              // its raw arguments for Pi validation and reimport that result
-              // after observed close. Valid JSON scalars/arrays also fail Pi
-              // validation, but the schema server/broker can accept a call
-              // for them: keep the ordinary proxy path (including late calls)
-              // so Pi's real validation error answers that live call.
-              if (
-                bridge.getOutput().content.some((b) => {
-                  if (b.type !== "toolCall" || typeof b.arguments !== "string")
-                    return false;
-                  try {
-                    JSON.parse(b.arguments);
-                    return false;
-                  } catch {
-                    return true;
-                  }
-                })
-              ) {
-                malformedHandoff = true;
-
-                void live.retire(["malformed_handoff_input"]).then(() => {
-                  if (finished) return;
-                  const diagnostic =
-                    malformedRetirementError ||
-                    (live.exitCode !== null && live.exitCode !== 0
-                      ? `CLI exited with code ${live.exitCode}`
-                      : undefined);
-                  const stderr = live.getStderr();
-                  if (diagnostic || stderr) {
-                    bridge.appendMarker(
-                      `[Claude CLI · malformed-input retirement diagnostic] ${[diagnostic, stderr].filter(Boolean).join("\n")}`,
-                    );
-                  }
-                  if (cancelled()) {
-                    endStreamWithError(
-                      options?.signal?.aborted
-                        ? "Request aborted"
-                        : "Request invalidated by CLI lifecycle",
-                      "abort",
-                    );
-                    return;
-                  }
-                  // Retirement may observe another CLI cycle for billing. Its
-                  // stop reason cannot hide the failed call Pi must validate.
-                  bridge.getOutput().stopReason = "toolUse";
-                  finishEpisode();
-                });
-                return;
-              }
-              if (live.allowHandoff) {
-                // Proxied handoff: pi executes the tool while the CLI blocks
-                // on `tools/call`. Hand the turn to pi now; the next call
-                // answers the CLI on this same process. Nothing is written
-                // to the CLI, so its transcript and cached prefix stay intact.
-                live.turnReported = addUsage(
-                  turnReportedBefore,
-                  bridgeUsage4(bridge.getOutput()),
-                );
-                releaseProcess("handoff");
-                finishEpisode();
-                return;
-              }
-              // Without the proxy, interrupt the CLI cleanly. Pi executes the
-              // returned calls, then a fresh process imports Pi's full history.
-              selfInterrupted = true;
-              sendInterrupt(proc);
-              return;
-            }
-          } else if (msg.type === "rate_limit_event") {
-            // Account-level state, not turn content: hand it to the host so a
-            // front-end can surface the window and its reset. Never touches
-            // the assistant message.
-            const info = (msg as any).rate_limit_info;
-            if (info && typeof info === "object") {
-              // A rejected window is the failover signal, but only when the
-              // turn then fails having emitted nothing (checked at result).
-              noteRateLimit(info);
-              try {
-                // Single-profile calls keep their exact prior shape (one
-                // argument); the account rides only when declared.
-                const label = accountLabel(attemptAccount);
-                if (label === undefined) options?.onRateLimit?.(info);
-                else options?.onRateLimit?.(info, label);
-              } catch {
-                /* a status push must never break a turn */
-              }
-            }
-          } else if (msg.type === "control_request") {
-            // Answered by CliProcess (it must be, attached or not).
-          } else if (msg.type === "result") {
-            const r: any = msg as any;
-            if (beforeTurnWrite.has(msg)) {
-              // Detached idle work completed before this input was submitted.
-              // Bill/retain it, but it cannot answer or acknowledge the new user.
-              applyResultUsage(r);
-              return;
-            }
-            // Usage-credit guard: the CLI billed this attempt to overage.
-            // Fail the call now — before failover (no replay onto another
-            // account), and before any success handling. Results are terminal,
-            // so this never fires mid-stream; the message states what
-            // already happened (executed tools stand, the rest is abandoned).
-            // The wording is deliberately non-retryable ("billing", never
-            // "rate limit"/"retry"): pi must fail fast, not back off.
-            if (overageBilled && !allowUsageCredits()) {
-              // Bill the failed turn from the terminal result first: spend
-              // the CLI reports only here (result `usage`/`modelUsage` with
-              // no streamed usage) must still reach Pi and the ledger.
-              // Bodies stay suppressed — the turn is failed, not answered.
-              applyResultUsage(r, bridge, false);
-              const toolCalls = bridge
-                .getOutput()
-                .content.filter((c: any) => c.type === "toolCall").length;
-              const guarded = [
-                "Claude billed this turn to overage usage credits (overage billing).",
-                "The usage-credit guard fails the turn; set PI_CLAUDE_TETHER_ALLOW_USAGE_CREDITS=1 to allow overage billing.",
-              ];
-              if (toolCalls > 0) {
-                // Proxied tools executed through the broker during the turn;
-                // an interrupted handoff never reaches a result with pi-side
-                // calls still pending, so those were not executed.
-                guarded.push(
-                  live.allowHandoff && sawHandoffTool
-                    ? `${toolCalls} tool call(s) in the failed turn already executed through the tool broker \u2014 their effects stand; the turn is failed so pi will not treat the answer as successful.`
-                    : `${toolCalls} tool call(s) in the failed turn were not executed \u2014 the failed turn abandons them.`,
-                );
-              } else if (bridge.getOutput().content.length > 0) {
-                guarded.push(
-                  "Assistant content already streamed stays in the transcript; the turn is failed so pi will not treat it as successful.",
-                );
-              }
-              const original =
-                r.error ??
-                (typeof r.result === "string" && r.is_error
-                  ? r.result
-                  : undefined) ??
-                (Array.isArray(r.errors) && r.errors.length > 0
-                  ? r.errors.join("; ")
-                  : undefined);
-              if (original) guarded.push(`The CLI also reported: ${original}`);
-              endStreamWithError(guarded.join(" "));
-              return;
-            }
-            const isError =
-              r.subtype !== "success" ||
-              r.is_error === true ||
-              typeof r.error === "string" ||
-              (Array.isArray(r.errors) && r.errors.length > 0);
-            if (isError && !selfInterrupted && !aborted) {
-              const errMsg =
-                r.error ??
-                (typeof r.result === "string" && r.is_error
-                  ? r.result
-                  : undefined) ??
-                (Array.isArray(r.errors) && r.errors.length > 0
-                  ? r.errors.join("; ")
-                  : `Claude CLI returned ${r.subtype ?? "non-success result"}`);
-              if (
-                failover &&
-                multiAccount &&
-                rejectedResetsAt !== undefined &&
-                mode !== "handoff" &&
-                !sawHandoffTool &&
-                !live.hasUnconfirmedHandoffResults &&
-                bridge.getOutput().content.length === 0
-              ) {
-                // Zero-output subscription-limit rejection (the observed
-                // production shape): this account is exhausted until the
-                // CLI-reported resetsAt. Retire the process; the driver
-                // re-runs the same request on the next non-exhausted
-                // account with a full history import, inside this same
-                // provider call. Anything emitted or handed off fails
-                // exactly as before (see below).
-                markAccountExhausted(attemptAccount, rejectedResetsAt);
-                lastFailover = { error: errMsg, from: attemptAccount };
-                // Drain every unpublished gate through the same cycle owner
-                // with publication muted, and carry the spend forward so the
-                // replayed attempt bills the turn once, not zero times. The
-                // rejected result rides along with bodies suppressed: spend
-                // the CLI reports only in `result` (helper-model `modelUsage`
-                // or a non-streamed `usage`) would otherwise vanish from a
-                // turn pi bills as successful.
-                accountUnpublished([
-                  ...responseQueue.splice(0),
-                  ...receiptQueue.splice(0),
-                  ...live.takeDetachedMessages(),
-                  r,
-                ]);
-                replayUsage = addUsage(
-                  replayUsage,
-                  bridgeUsage4(bridge.getOutput()),
-                );
-                replayContextTokens =
-                  bridge.getOutput().usage.totalTokens || replayContextTokens;
-
-                accountFailover = true;
-                void discardProcess("account_exhausted");
-                finishEpisode();
-                return;
-              }
-              if (
-                !sawHandoffTool &&
-                !live.hasUnconfirmedHandoffResults &&
-                bridge.getOutput().content.length === 0 &&
-                [
-                  r.usage?.input_tokens,
-                  r.usage?.output_tokens,
-                  r.usage?.cache_read_input_tokens,
-                  r.usage?.cache_creation_input_tokens,
-                ].every((value) => value === 0) &&
-                /^Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh\./i.test(
-                  String(errMsg),
-                )
-              ) {
-                // The CLI could not obtain credentials for this request. Retire
-                // its session; Pi alone decides whether to retry the user turn.
-
-                void discardProcess();
-                endStreamWithError(`server error: ${errMsg}`);
-                return;
-              }
-              if (isTransientApiError(String(errMsg))) {
-                applyResultUsage(r);
-                live.turnReported = ZERO_USAGE;
-                endStreamWithError(
-                  retryableDiagnostic(String(errMsg)),
-                  "result_error",
-                  true,
-                );
-                return;
-              }
-              // Failed processes are discarded; the next turn imports Pi history.
-              void discardProcess();
-              endStreamWithError(errMsg);
-              return;
-            }
-            // Authoritative episode usage. After a self-interrupt the result
-            // is `error_during_execution` BY DESIGN — the turn content (the
-            // handoff toolCall) is already accumulated; usage still applies.
-            applyResultUsage(r);
-
-            if (aborted) {
-              live.turnReported = ZERO_USAGE;
-              endStreamWithError("Request aborted", "abort", true);
-              return;
-            }
-            if (
-              !live.alive ||
-              live.retired ||
-              live.hasUnconfirmedHandoffResults
-            ) {
-              endStreamWithError(
-                "CLI ended before confirming the handed-off tool result",
-                "handoff_unconfirmed",
-              );
-              return;
-            }
-            if (drainingForUser) {
-              drainingForUser = false;
-              selfInterrupted = false;
-              sawHandoffTool = false;
-              live.writeSteer(queuedUsers!);
-              queuedUsers = undefined;
-              resetInactivityTimer();
-              return;
-            }
-
-            // An empty boundary cannot acknowledge our pending user turn.
-            // Keep reading until the CLI produces content or reports spend.
-            if (!isError && !selfInterrupted && !aborted && episodeIsEmpty()) {
-              live.resumeTurn();
-              resetInactivityTimer();
-              return;
-            }
-
-            // Default stream-json priority absorbs users at the next tool
-            // boundary; a racing result may still answer the previous user.
-            // Keep reading until a nonempty result echoes our steer UUID(s).
-            // Missing echo metadata cannot justify waiting forever or reuse.
-            const steers = live.confirmSteers(r);
-            if (
-              !isError &&
-              !selfInterrupted &&
-              !aborted &&
-              steers === "pending"
-            ) {
-              live.resumeTurn();
-              resetInactivityTimer();
-              return;
-            }
-            if (steers === "unconfirmed") {
-              retireUnconfirmedSteer();
-              finishEpisode();
-              return;
-            }
-
-            // Park ordinary turns; an interrupted handoff requires a full Pi reimport.
-            live.turnReported = ZERO_USAGE;
-            if (selfInterrupted && !aborted) {
-              void live.retire(["handoff_interrupt"]);
-            } else {
-              releaseProcess("turn-end");
-            }
-            finishEpisode();
+          if (
+            providerObserver &&
+            (msg.type === "stream_event" || msg.type === "result") &&
+            !(msg as any).parent_tool_use_id
+          ) {
+            observerQueue.push(msg);
+            if (!observingFrames) void drainProviderFrames();
+            return;
           }
+          handleAcceptedFrame(msg);
         },
       };
 
-      // Attach: buffered lines (a handoff gap) replay first, then live ones.
-      if (!finished) {
-        live.attach(sink);
-        resetInactivityTimer();
+      async function drainProviderFrames(): Promise<void> {
+        observingFrames = true;
+        try {
+          while (observerQueue.length && !finished) {
+            if (invalidated()) {
+              endStreamWithError(
+                "Request invalidated by CLI lifecycle",
+                "abort",
+              );
+              break;
+            }
+            // Keep the head until its observer settles so aborts, handler
+            // failures and receipt replay can still account its usage.
+            const frame = observerQueue[0];
+            if (
+              !observedProviderFrames.has(frame) &&
+              (frame.type === "result" || !selfInterrupted)
+            ) {
+              observedProviderFrames.add(frame);
+              await providerObserver!(
+                Object.freeze({
+                  source: "claude-cli-stream-json",
+                  wireFidelity: "cli-stream-json",
+                  missingWireEvents: MISSING_CLI_WIRE_EVENTS,
+                  frameType: frame.type,
+                  ...(frame.type === "stream_event"
+                    ? { event: frame.event }
+                    : { result: frame }),
+                }),
+                model,
+              );
+            }
+            if (finished) break;
+            observerQueue.shift();
+            handleAcceptedFrame(frame);
+          }
+        } catch (error: unknown) {
+          endStreamWithError(
+            `Pi provider_stream_event handler failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        } finally {
+          observingFrames = false;
+          if (observerQueue.length && finished && !live.retired)
+            live.prependDetachedMessages(observerQueue.splice(0));
+          if (pendingClose !== undefined && !finished)
+            sink.onClose(pendingClose);
+        }
       }
+
+      function handleAcceptedFrame(msg: EpisodeFrame): void {
+        if (invalidated()) {
+          accountUnpublished([msg]);
+          endStreamWithError("Request invalidated by CLI lifecycle", "abort");
+          return;
+        }
+        // A transport may close after its result has already crossed the
+        // gates. Drain that accepted tail; do not treat it as cancellation.
+        if (live.retired && pendingClose === undefined) selfInterrupted = true;
+        if (msg.type === "stream_event") {
+          // Only forward top-level events to pi's event bridge.
+          // Sub-agent events (parent_tool_use_id !== null) are internal to the CLI.
+          const isTopLevel = !(msg as any).parent_tool_use_id;
+          if (isTopLevel) {
+            const block = msg.event.content_block;
+            if (
+              !selfInterrupted &&
+              msg.event.type === "content_block_start" &&
+              block?.type === "tool_use" &&
+              block.name &&
+              isHandoffClaudeTool(block.name)
+            )
+              sawHandoffTool = true;
+            // Interruption suppresses bodies, never already observed billing.
+            if (selfInterrupted) accountUnpublished([msg]);
+            else bridge.handleEvent(msg.event);
+          }
+
+          if (
+            isTopLevel &&
+            msg.event.type === "message_stop" &&
+            sawHandoffTool &&
+            !selfInterrupted
+          ) {
+            // Syntactically invalid JSON cannot become tools/call. Keep
+            // its raw arguments for Pi validation and reimport that result
+            // after observed close. Valid JSON scalars/arrays also fail Pi
+            // validation, but the schema server/broker can accept a call
+            // for them: keep the ordinary proxy path (including late calls)
+            // so Pi's real validation error answers that live call.
+            if (
+              bridge.getOutput().content.some((b) => {
+                if (b.type !== "toolCall" || typeof b.arguments !== "string")
+                  return false;
+                try {
+                  JSON.parse(b.arguments);
+                  return false;
+                } catch {
+                  return true;
+                }
+              })
+            ) {
+              malformedHandoff = true;
+
+              void live.retire(["malformed_handoff_input"]).then(() => {
+                if (finished) return;
+                const diagnostic =
+                  malformedRetirementError ||
+                  (live.exitCode !== null && live.exitCode !== 0
+                    ? `CLI exited with code ${live.exitCode}`
+                    : undefined);
+                const stderr = live.getStderr();
+                if (diagnostic || stderr) {
+                  bridge.appendMarker(
+                    `[Claude CLI · malformed-input retirement diagnostic] ${[diagnostic, stderr].filter(Boolean).join("\n")}`,
+                  );
+                }
+                if (cancelled()) {
+                  endStreamWithError(
+                    options?.signal?.aborted
+                      ? "Request aborted"
+                      : "Request invalidated by CLI lifecycle",
+                    "abort",
+                  );
+                  return;
+                }
+                // Retirement may observe another CLI cycle for billing. Its
+                // stop reason cannot hide the failed call Pi must validate.
+                bridge.getOutput().stopReason = "toolUse";
+                finishEpisode();
+              });
+              return;
+            }
+            if (live.allowHandoff) {
+              // Proxied handoff: pi executes the tool while the CLI blocks
+              // on `tools/call`. Hand the turn to pi now; the next call
+              // answers the CLI on this same process. Nothing is written
+              // to the CLI, so its transcript and cached prefix stay intact.
+              live.turnReported = addUsage(
+                turnReportedBefore,
+                bridgeUsage4(bridge.getOutput()),
+              );
+              releaseProcess("handoff");
+              finishEpisode();
+              return;
+            }
+            // Without the proxy, interrupt the CLI cleanly. Pi executes the
+            // returned calls, then a fresh process imports Pi's full history.
+            selfInterrupted = true;
+            sendInterrupt(proc);
+            return;
+          }
+        } else if (msg.type === "control_request") {
+          // Answered by CliProcess (it must be, attached or not).
+        } else if (msg.type === "result") {
+          const r: any = msg as any;
+          applyResultUsage(r);
+          // Usage-credit guard: the CLI billed this attempt to overage.
+          // Fail the call now — before failover (no replay onto another
+          // account), and before any success handling. Results are terminal,
+          // so this never fires mid-stream; the message states what
+          // already happened (executed tools stand, the rest is abandoned).
+          // The wording is deliberately non-retryable ("billing", never
+          // "rate limit"/"retry"): pi must fail fast, not back off.
+          if (overageBilled && !allowUsageCredits()) {
+            const toolCalls = bridge
+              .getOutput()
+              .content.filter((c: any) => c.type === "toolCall").length;
+            const guarded = [
+              "Claude billed this turn to overage usage credits (overage billing).",
+              "The usage-credit guard fails the turn; set PI_CLAUDE_TETHER_ALLOW_USAGE_CREDITS=1 to allow overage billing.",
+            ];
+            if (toolCalls > 0) {
+              // Proxied tools executed through the broker during the turn;
+              // an interrupted handoff never reaches a result with pi-side
+              // calls still pending, so those were not executed.
+              guarded.push(
+                live.allowHandoff && sawHandoffTool
+                  ? `${toolCalls} tool call(s) in the failed turn already executed through the tool broker \u2014 their effects stand; the turn is failed so pi will not treat the answer as successful.`
+                  : `${toolCalls} tool call(s) in the failed turn were not executed \u2014 the failed turn abandons them.`,
+              );
+            } else if (bridge.getOutput().content.length > 0) {
+              guarded.push(
+                "Assistant content already streamed stays in the transcript; the turn is failed so pi will not treat it as successful.",
+              );
+            }
+            const original =
+              r.error ??
+              (typeof r.result === "string" && r.is_error
+                ? r.result
+                : undefined) ??
+              (Array.isArray(r.errors) && r.errors.length > 0
+                ? r.errors.join("; ")
+                : undefined);
+            if (original) guarded.push(`The CLI also reported: ${original}`);
+            endStreamWithError(guarded.join(" "));
+            return;
+          }
+          const isError = isErrorResult(r);
+          if (isError && !selfInterrupted && !aborted) {
+            const errMsg =
+              r.error ??
+              (typeof r.result === "string" && r.is_error
+                ? r.result
+                : undefined) ??
+              (Array.isArray(r.errors) && r.errors.length > 0
+                ? r.errors.join("; ")
+                : `Claude CLI returned ${r.subtype ?? "non-success result"}`);
+            const resetsAt = rejectedRateLimit?.resetsAt;
+            const quotaError = rejectedRateLimit
+              ? `Claude subscription quota exceeded (${rejectedRateLimit.rateLimitType ?? "unknown window"}; account ${attemptAccount}; ${resetsAt === undefined ? "reset unknown" : `resets ${new Date(resetsAt * 1000).toISOString()}`}${rejectedRateLimit.overageDisabledReason ? `; overage disabled: ${rejectedRateLimit.overageDisabledReason}` : ""}). CLI reported: ${errMsg}`
+              : undefined;
+            if (
+              quotaError &&
+              failover &&
+              multiAccount &&
+              resetsAt !== undefined &&
+              mode !== "handoff" &&
+              !sawHandoffTool &&
+              !live.hasUnconfirmedHandoffResults &&
+              bridge.getOutput().content.length === 0
+            ) {
+              // Zero-output subscription-limit rejection (the observed
+              // production shape): this account is exhausted until the
+              // CLI-reported resetsAt. Retire the process; the driver
+              // re-runs the same request on the next non-exhausted
+              // account with a full history import, inside this same
+              // provider call. Anything emitted or handed off fails
+              // exactly as before (see below).
+              markAccountExhausted(attemptAccount, resetsAt);
+              lastFailover = { error: quotaError, from: attemptAccount };
+              // Drain every unpublished gate through the same cycle owner
+              // with publication muted, and carry the spend forward so the
+              // replayed attempt bills the turn once, not zero times.
+              accountUnpublished([
+                ...responseQueue.splice(0),
+                ...receiptQueue.splice(0),
+                ...steerQueue.splice(0),
+                ...live.takeDetachedMessages(),
+              ]);
+              replayUsage = addUsage(
+                replayUsage,
+                bridgeUsage4(bridge.getOutput()),
+              );
+              replayContextTokens =
+                bridge.getOutput().usage.totalTokens || replayContextTokens;
+
+              accountFailover = true;
+              void discardProcess("account_exhausted");
+              finishEpisode();
+              return;
+            }
+            if (quotaError) {
+              endStreamWithError(quotaError, "account_exhausted");
+              return;
+            }
+            if (
+              !sawHandoffTool &&
+              !live.hasUnconfirmedHandoffResults &&
+              bridge.getOutput().content.length === 0 &&
+              Object.values(bridgeUsage4(bridge.getOutput())).every(
+                (value) => value === 0,
+              ) &&
+              /^Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh\./i.test(
+                String(errMsg),
+              )
+            ) {
+              // The CLI could not obtain credentials for this request. Retire
+              // its session; Pi alone decides whether to retry the user turn.
+
+              void discardProcess();
+              endStreamWithError(`server error: ${errMsg}`);
+              return;
+            }
+            if (isTransientApiError(String(errMsg))) {
+              live.turnReported = ZERO_USAGE;
+              endStreamWithError(
+                retryableDiagnostic(String(errMsg)),
+                "result_error",
+                !submittedTurn,
+              );
+              return;
+            }
+            const hitOutputCeiling =
+              maxOutputTokens !== undefined &&
+              !live.hasUnconfirmedHandoffResults &&
+              errMsg ===
+                `API Error: Claude's response exceeded the ${maxOutputTokens} output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.`;
+            // The CLI did not complete its transcript; the next turn imports Pi history.
+            void discardProcess();
+            if (hitOutputCeiling) {
+              // Keep streamed partial content and the already-accounted spend,
+              // never the error envelope's diagnostic as answer text.
+              bridge.getOutput().stopReason = "length";
+              finishEpisode();
+              return;
+            }
+            endStreamWithError(errMsg);
+            return;
+          }
+          if (aborted) {
+            live.turnReported = ZERO_USAGE;
+            endStreamWithError("Request aborted", "abort", true);
+            return;
+          }
+          if (
+            ((!live.alive || live.retired) &&
+              (pendingClose === undefined || drainingForUser)) ||
+            live.hasUnconfirmedHandoffResults
+          ) {
+            endStreamWithError(
+              "CLI ended before confirming the handed-off tool result",
+              "handoff_unconfirmed",
+            );
+            return;
+          }
+          if (drainingForUser) {
+            drainingForUser = false;
+            selfInterrupted = false;
+            sawHandoffTool = false;
+            live.writeSteer(queuedUsers!);
+            queuedUsers = undefined;
+            return;
+          }
+
+          // An empty boundary cannot acknowledge our pending user turn.
+          // Keep reading until the CLI produces content or reports spend.
+          if (!isError && !selfInterrupted) {
+            const finalText =
+              typeof r.result === "string" ? r.result : undefined;
+            if (!finalText?.trim() && episodeIsEmpty()) {
+              live.resumeTurn();
+              return;
+            }
+            bridge.applyResultText(finalText);
+          }
+
+          // Park ordinary turns; an interrupted handoff requires a full Pi reimport.
+          live.turnReported = ZERO_USAGE;
+          if (selfInterrupted && !aborted) {
+            void live.retire(["handoff_interrupt"]);
+          } else {
+            releaseProcess("turn-end");
+          }
+          finishEpisode();
+        }
+      }
+
+      // Attach: buffered lines (a handoff gap) replay first, then live ones.
+      if (!finished) live.attach(sink);
 
       // Continue the parked process
       if (mode === "handoff") {
@@ -1624,11 +1819,7 @@ export function streamViaCli(
         });
       } else if (mode === "turn" && !finished && !aborted) {
         awaitingTurnWrite = false;
-        live.writeUser(
-          delta.length
-            ? replayPiMessages(delta)
-            : "Retry the failed request. Continue from the existing conversation; do not repeat completed tool actions.",
-        );
+        live.writeUser(replayPiMessages(delta));
         submittedTurn = true;
         live.recoverableFailure = undefined;
       }
@@ -1643,8 +1834,10 @@ export function streamViaCli(
         // Drain every unpublished gate and the retirement tail through the
         // existing cycle/result owner, with publication muted and bodies skipped.
         accountUnpublished([
+          ...observerQueue.splice(0),
           ...responseQueue.splice(0),
           ...receiptQueue.splice(0),
+          ...steerQueue.splice(0),
           ...live.takeDetachedMessages(),
         ]);
         replayUsage = addUsage(replayUsage, bridgeUsage4(bridge.getOutput()));

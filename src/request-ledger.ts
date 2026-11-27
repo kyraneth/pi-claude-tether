@@ -4,8 +4,9 @@ import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { packageLedgerDir } from "./data-dir.js";
-import type { ReceiptImageHeader } from "./receipt-image.js";
+import type { ReceiptImageDerivative, ReceiptImageHeader } from "./receipt-image.js";
 import type { ErrorTruncation } from "./receipt-error.js";
+import type { ReimportDegradation } from "./pi-context.js";
 
 // One ordered, best-effort writer. No request awaits it; no rotation or limits.
 // Disk/write failure, host process.exit() or SIGKILL can lose pending rows;
@@ -96,6 +97,38 @@ export interface HandoffReceiptMismatch {
 
 export type EpisodeMode = "spawn" | "turn" | "handoff";
 export class RequestLedger {
+  static toolCatalogStaged(toolCount: number): void {
+    append({ type: "tool_catalog_staged", toolCount });
+  }
+
+  static cliVersionUnqualified(version: string, testedMin: string, testedMax: string): void {
+    append({ type: "cli_version_unqualified", version, testedMin, testedMax });
+  }
+
+  static accountStoreMigrated(): void {
+    append({ type: "account_store_migrated" });
+  }
+
+  /** A logical request can be refused before a Claude process exists. */
+  static toolSamplingDegradation(details: {
+    piSessionId: string | undefined;
+    requestedModel: string;
+    tools: string[];
+    outcome: "proceed" | "refuse";
+  }): void {
+    append({ type: "tool_sampling_degradation", ...details, piSessionId: details.piSessionId ?? null });
+  }
+
+  static budgetThinkingDegradation(details: {
+    piSessionId: string | undefined;
+    requestedModel: string;
+    requestedEffort: string | undefined;
+    maxOutputTokens: number | undefined;
+    outcome: "proceed" | "refuse";
+  }): void {
+    append({ type: "budget_thinking_degradation", ...details, piSessionId: details.piSessionId ?? null });
+  }
+
   readonly processId = randomUUID();
   private episodeId: string | null = null;
   private mode: EpisodeMode | null = null;
@@ -122,6 +155,10 @@ export class RequestLedger {
       spawnCause: string[];
       systemPromptBytes: number;
       toolSchemaBytes: number | null;
+      requestedCacheRetention?: "none" | "short" | "long" | "default";
+      reimportDegradation?: ReimportDegradation;
+      initToolInventoryScope?: "names-and-connection-not-wire-schemas";
+      unforwardedPreferredStrictTools?: number;
       /** Account name, set only when multiple profiles are declared. */
       account?: string;
     },
@@ -129,6 +166,10 @@ export class RequestLedger {
     this.record("process_spawn", {
       systemPromptBytes: metadata.systemPromptBytes,
       toolSchemaBytes: metadata.toolSchemaBytes,
+      requestedCacheRetention: metadata.requestedCacheRetention,
+      reimportDegradation: metadata.reimportDegradation,
+      initToolInventoryScope: metadata.initToolInventoryScope,
+      unforwardedPreferredStrictTools: metadata.unforwardedPreferredStrictTools,
     });
   }
 
@@ -177,13 +218,20 @@ export class RequestLedger {
     this.detached = [];
   }
   retire(reasons: string[], handoffReceiptMismatch?: HandoffReceiptMismatch): void {
-    if (this.metadata.piSessionId)
+    if (this.metadata.piSessionId && this.metadata.requestedCacheRetention !== "none")
       retirementCauses.set(this.metadata.piSessionId, reasons);
     this.flushDetached();
     this.record("retire", { reasons, ...(handoffReceiptMismatch ? { handoffReceiptMismatch } : {}) });
   }
   toolResultLoss(toolUseId: string, loss: ErrorTruncation): void {
     this.record("tool_result_vendor_truncation", { toolUseId, ...loss });
+  }
+  toolResultErrorNormalized(toolUseId: string): void {
+    this.record("tool_result_error_normalized", { toolUseId });
+  }
+  toolResultImageDerivative(toolUseId: string, images: ReceiptImageDerivative[]): void {
+    const resized = images.some(({ original, echoed }) => original.width !== echoed.width || original.height !== echoed.height);
+    this.record(resized ? "tool_result_image_resized" : "tool_result_image_reencoded", { toolUseId, images, evidence: "header-dimensions-only" });
   }
   exit(code: number | null): void {
     this.flushDetached();
@@ -236,7 +284,10 @@ export class RequestLedger {
         }),
       );
       // This is a separate raw envelope row, NEVER added to request usage.
+      const observedUnexpectedCacheWrite = this.metadata.requestedCacheRetention === "none" &&
+        ((number(msg.usage?.cache_creation_input_tokens) ?? 0) > 0 || modelUsage.some((row) => (row.cacheWrite ?? 0) > 0));
       this.measurement("result", {
+        ...(observedUnexpectedCacheWrite ? { observedUnexpectedCacheWrite: true } : {}),
         usage: usage(msg.usage),
         cumulativeModelUsage: modelUsage,
         totalCostUsd: number(msg.total_cost_usd),

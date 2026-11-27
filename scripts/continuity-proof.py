@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Native installed Pi 1.4.0 RPC continuity proof; explicit source loading only.
+"""Native Pi RPC continuity proof; explicit source loading only.
 
 Live (uses your Claude Haiku subscription; never runs on import/help):
   python3 continuity-proof.py --source-extension-dir /checkout/integrations/pi-claude-tether \
     --output-dir /tmp/continuity-proof-candidate --live
 Baseline: use the script from the baseline checkout (matching its provider/env identity), with fresh output.
 Stub: replace --live with --stub (embedded fail-closed fixture), optionally
-  --transient-retry to prove native parked retry. Or use --stub-cli /path/to/fixture.
+  --transient-retry to prove native retry with clean transcript reimport. Or use --stub-cli /path/to/fixture.
 The basic e2e stub is not a continuity fixture. A compatible fixture
 must support these synthetic prompts, continuity_tool's plain/abort/steer modes,
 native MCP handoffs, Haiku model metadata, and persistent user UUID acknowledgments.
@@ -31,6 +31,7 @@ import subprocess
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -60,9 +61,8 @@ def package_data_dir(source: Path, home: Path) -> Path:
         base = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local/share"))
         return base / "pi-claude-tether"
     return home / ".local/share/pi-claude-cli"
-# Bundled updater policy only when this installation has no owned SDK.
-# Exact tested version for this installed-engine proof; not a compatibility range.
-SUPPORTED_INSTALLED_PI_VERSION = "1.4.0"
+
+
 SYSTEM = ("This is a synthetic continuity proof. Call continuity_tool exactly once when asked, "
           "using precisely the requested mode. Use no other tools. After its result, reply only "
           "with the requested marker. Obey newer user steering over older instructions. "
@@ -242,12 +242,13 @@ if (args[0] === 'auth' && args[1] === 'status') {
 const model = args[args.indexOf('--model')+1];
 if (model !== 'claude-haiku-5-5') throw new Error('Stub exact-model selection changed');
 const config = JSON.parse(fs.readFileSync(args[args.indexOf('--mcp-config')+1], 'utf8'));
-const [, , socketPath, session, secretPath] = config.mcpServers['custom-tools'].args;
+const [, schemaPath, socketPath, session, secretPath] = config.mcpServers['custom-tools'].args;
 if (!socketPath || !secretPath) throw new Error('Stub requires the native custom-tool handoff broker');
 const trace = row => fs.appendFileSync(process.env.CONTINUITY_STUB_LOG,
   JSON.stringify({monoNs:process.hrtime.bigint().toString(),pid:process.pid,...row})+'\n');
 trace({type:'spawn',session,configDir:process.env.CLAUDE_CONFIG_DIR || null});
-emit({type:'system',subtype:'init',session_id:session,model,apiKeySource:'none'});
+const tools = JSON.parse(fs.readFileSync(schemaPath, 'utf8')).map(tool => 'mcp__custom-tools__' + tool.name);
+emit({type:'system',subtype:'init',session_id:session,model,apiKeySource:'none',tools,mcp_servers:[{name:'custom-tools',status:'connected'}]});
 // Overage proof: account B answers, the default profile rejects with the real
 // weekly-limit text after a rejected window, emitting nothing else.
 const failover = process.env.CONTINUITY_FAILOVER === '1';
@@ -265,7 +266,7 @@ function limitRejected() {
     utilization:1.01, isUsingOverage:false}});
   result("You've hit your weekly limit \u00b7 resets Jan 1, 12am (Europe/Paris)");
 }
-let turn, lastToolResult, seq = 0, retrySeen = false;
+let turn, lastToolResult, seq = 0;
 const usage = {input_tokens:5,output_tokens:3,cache_read_input_tokens:200,cache_creation_input_tokens:0};
 const frame = event => emit({type:'stream_event',event,parent_tool_use_id:null,session_id:session});
 function cycle(text, tool) {
@@ -298,7 +299,7 @@ function user(msg) {
   // independently and must not be disguised as model confusion by this fixture.
   const userIndex = Array.isArray(blocks) ? blocks.findLastIndex(b => b.type === 'text' && b.text === 'USER:') : -1;
   const tail = userIndex < 0 ? blocks : blocks.slice(userIndex+1);
-  const boundary = Array.isArray(tail) ? tail.findIndex(b => b.type === 'text' && (b.text === 'ASSISTANT:' || b.text.startsWith('TOOL RESULT ('))) : -1;
+  const boundary = Array.isArray(tail) ? tail.findIndex(b => b.type === 'text' && (/^ASSISTANT(?: \((?:error|aborted)\))?:$/.test(b.text) || b.text.startsWith('TOOL RESULT ('))) : -1;
   const text = textOf(boundary < 0 ? tail : tail.slice(0,boundary));
   trace({type:'stdin_user',uuid:msg.uuid,contentKinds:Array.isArray(blocks)?blocks.map(b=>b.type):['string'],sha256:crypto.createHash('sha256').update(JSON.stringify(blocks)).digest('hex')});
   if (turn) throw new Error('User appended while prior tool turn is active: default priority=next is NOT independent steering');
@@ -344,24 +345,23 @@ function user(msg) {
     return;
   }
   if (text.includes('CONTINUITY-RETRY')) {
-    if (process.env.CONTINUITY_REFRESH_RETRY !== '1') {
-      if (retrySeen) throw new Error('Transient retry resent the original failed user/prefix');
-      retrySeen = true;
-      result('Request timed out'); return;
-    }
-    const markerFile = process.env.CONTINUITY_STUB_LOG + '.refresh-seen';
+    const refresh = process.env.CONTINUITY_REFRESH_RETRY === '1';
+    const markerFile = process.env.CONTINUITY_STUB_LOG + '.retry-seen';
     if (!fs.existsSync(markerFile)) {
       fs.writeFileSync(markerFile, 'failed before model');
-      trace({type:'refresh_failure_before_model'});
-      result('Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. This is usually transient; retry in a minute, and if it persists close other Claude Code processes or sign in again'); return;
+      trace({type:refresh ? 'refresh_failure_before_model' : 'transient_failure', originalText:text});
+      result(refresh ? 'Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. This is usually transient; retry in a minute, and if it persists close other Claude Code processes or sign in again' : 'Request timed out'); return;
     }
-    trace({type:'refresh_retry_received_user'});
+    const history = textOf(blocks);
+    if (text !== 'CONTINUITY-RETRY. Do not call tools. Reply exactly RETRY-OK.' ||
+        !history.includes('CONTINUITY-TOOL-PLAIN') || history.includes('Retry the failed request.'))
+      throw new Error('Retry did not import the exact original request and previously completed tool result');
+    trace({type:refresh ? 'refresh_retry_received_user' : 'transient_retry_received_user', originalText:text});
     cycle('RETRY-OK'); result(); return;
   }
   if (failover && !failoverB && text.includes('FAILOVER')) { limitRejected(); return; }
   let marker;
-  if (retrySeen && text.includes('Retry the failed request. Continue from the existing conversation')) marker='RETRY-OK';
-  else if (text.includes('ABORT-OK')) marker='ABORT-OK';
+  if (text.includes('ABORT-OK')) marker='ABORT-OK';
   else if (text.includes('STEER-OK')) marker='STEER-OK';
   else if (text.includes('Recall the exact text returned')) {
     if (!lastToolResult) throw new Error('The real broker result was not retained before interrupt');
@@ -430,6 +430,26 @@ def resolve_owned_pi(pi_bin_arg, source, *, allow_missing=False):
         raise RuntimeError(detail or "Owned Pi engine resolution failed ([owned-pi-engine-unavailable])")
     owned = json.loads(proc.stdout)
     return Path(owned["cli"]), owned["version"]
+
+
+def check_pi_version(source, version, exit_code, expected_version):
+    if expected_version is not None:
+        matches = version == expected_version
+        requirement = expected_version
+    else:
+        # Without an owned SDK, the updater accepts stable patches at or above
+        # the shipped devDependency pin, within the same major/minor series.
+        pin = json.loads((source / "package.json").read_text())["devDependencies"]["@earendil-works/pi-coding-agent"]
+        stable = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        pinned = re.fullmatch(stable, pin) if isinstance(pin, str) else None
+        if not pinned:
+            raise RuntimeError("The Pi devDependency must pin a stable version")
+        observed = re.fullmatch(stable, version)
+        matches = bool(observed and observed.groups()[:2] == pinned.groups()[:2]
+                       and int(observed[3]) >= int(pinned[3]))
+        requirement = f"{pin} or a newer patch in the same series"
+    if exit_code or not matches:
+        raise RuntimeError(f"Required Pi {requirement}; observed {version!r}")
 
 
 def dump(path, data):
@@ -1001,7 +1021,7 @@ async def run(args):
         # Explicit updater-only exception; ordinary fixtures never infer this route.
         pi = Path(args.installed_pi_bin).resolve(strict=True)
         owned = resolve_owned_pi(None, source, allow_missing=True)
-        expected_version = owned[1] if owned else SUPPORTED_INSTALLED_PI_VERSION
+        expected_version = owned[1] if owned else None
     else:
         pi, expected_version = resolve_owned_pi(args.pi_bin, source)
     if not pi.is_file() or not os.access(pi, os.X_OK):
@@ -1071,8 +1091,7 @@ async def run(args):
     version_stdout, version_stderr = await version_process.communicate()
     version = version_stdout.decode().strip()
     dump(output / "pi-version.json", {"argv": [str(pi), "-ne", "--version"], "version": version, "exitCode": version_process.returncode, "stderrBytes": len(version_stderr)})
-    if version != expected_version or version_process.returncode:
-        raise RuntimeError(f"Required Pi {expected_version}; observed {version!r}")
+    check_pi_version(source, version, version_process.returncode, expected_version)
     argv = [str(pi), "--mode", "rpc", "-ne", "-e", str(entry), "-e", str(fixture),
             "--provider", PROVIDER, "--model", MODEL, "--thinking", "off",
             "--session-dir", str(output / "sessions"), "--system-prompt", SYSTEM +
@@ -1355,7 +1374,8 @@ async def run(args):
             qualification_failures.append("Native Pi did not exit cleanly")
         if measurements["physicalCoverageGaps"] or not measurements["physicalRequests"]:
             qualification_failures.append("Physical request accounting has explicit coverage gaps")
-        expected_starts = 3 if args.failover else (2 if args.seed_receipt_mismatch or args.refresh_retry else 1)
+        retry_scenario = args.transient_retry or args.scenario == "transient"
+        expected_starts = 3 if args.failover else 1 + int(args.seed_receipt_mismatch) + int(retry_scenario)
         if measurements["totalCliStarts"] != expected_starts:
             qualification_failures.append("Unexpected main CLI process count for the requested seeded/non-seeded workload")
         cli_rows = [json.loads(line) for line in (output / "cli-metadata.jsonl").read_text().splitlines()]
@@ -1374,12 +1394,16 @@ async def run(args):
                 old_exit = [row for row in cli_rows if row.get("pid") == starts[0]["pid"] and row.get("type") in ("cli_exit", "cli_close")]
                 if not old_exit or min(int(row["seq"]) for row in old_exit) >= int(starts[1]["seq"]):
                     qualification_failures.append("Replacement spawned before old-process termination was observed")
-        if args.refresh_retry:
+        if retry_scenario:
             stub_rows = [json.loads(line) for line in (output / "stub-events.jsonl").read_text().splitlines()]
-            failures = [row for row in stub_rows if row.get("type") == "refresh_failure_before_model"]
-            retries = [row for row in stub_rows if row.get("type") == "refresh_retry_received_user"]
-            if len(failures) != 1 or len(retries) != 1 or failures[0]["pid"] == retries[0]["pid"]:
-                qualification_failures.append("Refresh retry did not reimport the user through a new CLI after the seeded pre-model failure")
+            failure_type = "refresh_failure_before_model" if args.refresh_retry else "transient_failure"
+            retry_type = "refresh_retry_received_user" if args.refresh_retry else "transient_retry_received_user"
+            failures = [row for row in stub_rows if row.get("type") == failure_type]
+            retries = [row for row in stub_rows if row.get("type") == retry_type]
+            if len(failures) != 1 or len(retries) != 1 or failures[0]["pid"] == retries[0]["pid"] or failures[0]["originalText"] != retries[0]["originalText"]:
+                qualification_failures.append("Pi retry did not import the original user request through a new CLI")
+            if retries and any(row.get("type") == "tool_result" and row["pid"] == retries[0]["pid"] for row in stub_rows):
+                qualification_failures.append("Pi retry re-executed a completed tool")
         if args.failover:
             qualification_failures.extend(failover_qualification(output, measurements, manifest))
         if args.overage:
@@ -1417,7 +1441,7 @@ def main():
     parser.add_argument("--parallel-handoff", action="store_true", help="Request two results in the same native handoff")
     parser.add_argument("--seed-receipt-mismatch", action="store_true", help="Rewrite one synthetic stdout receipt to prove transparent retirement/replay")
     parser.add_argument("--scenario", choices=("all", "abort", "steer", "transient", "receipt"), default="all", help="Independent continuity scenario; baseline-tool and warm-followup are always included")
-    parser.add_argument("--transient-retry", action="store_true", help="Stub-only: synthesize one timeout then require native Pi parked retry")
+    parser.add_argument("--transient-retry", action="store_true", help="Stub-only: synthesize one timeout then require native Pi retry with a fresh CLI and the original request")
     parser.add_argument("--refresh-retry", action="store_true", help="Stub-only: synthesize pre-model refresh contention and require native Pi retry")
     args = parser.parse_args()
     if args.installed_pi_bin and not (args.stub or args.stub_cli):

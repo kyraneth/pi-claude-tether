@@ -1,6 +1,6 @@
 {
   "name": "pi-claude-tether",
-  "version": "0.12.1",
+  "version": "0.13.2",
   "description": "Use your Claude subscription in Pi through the official Claude Code CLI",
   "main": "index.ts",
   "keywords": [
@@ -50,6 +50,7 @@
   },
   "scripts": {
     "scan:public": "node scripts/check-public-tree.mjs",
+    "smoke:installed": "bash scripts/smoke-installed.sh",
     "export:manifest": "node scripts/export-manifest",
     "test": "vitest run --reporter=verbose",
     "test:coverage": "vitest run --coverage",

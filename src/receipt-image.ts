@@ -63,28 +63,35 @@ export function receiptImageHeader(block: any): ReceiptImageHeader | null {
     ? { mediaType, width, height } : null;
 }
 
-export function matchesDerivativeImages(expected: any[], observed: any[]): boolean {
-  if (expected.length !== observed.length) return false;
-  let images = 0;
+export interface ReceiptImageDerivative {
+  blockIndex: number;
+  original: ReceiptImageHeader;
+  echoed: ReceiptImageHeader;
+}
+
+export function receiptImageDerivatives(expected: any[], observed: any[]): ReceiptImageDerivative[] | undefined {
+  if (expected.length !== observed.length) return;
+  const images: ReceiptImageDerivative[] = [];
   for (let i = 0; i < expected.length; i++) {
     const a = expected[i], b = observed[i];
-    if (a?.type !== b?.type) return false;
+    if (a?.type !== b?.type) return;
     if (a.type === "text") {
-      if (typeof a.text !== "string" || a.text !== b.text) return false;
+      if (typeof a.text !== "string" || a.text !== b.text) return;
     } else if (a.type === "image") {
+      if (JSON.stringify(a) === JSON.stringify(b)) continue;
       const x = receiptImageHeader(a), y = receiptImageHeader(b);
-      if (!x || !y || y.width > x.width || y.height > x.height) return false;
+      if (!x || !y || y.width > x.width || y.height > x.height) return;
       // Fit-inside fixes one dimension and rounds the other to the nearest
       // integer: cross-product error cannot exceed half that fixed dimension.
       // Test both possible fixed axes, using integers to avoid division drift.
       // PNG dimensions can make these products exceed Number.MAX_SAFE_INTEGER.
       const difference = BigInt(y.width) * BigInt(x.height) - BigInt(y.height) * BigInt(x.width);
       const delta = difference < 0n ? -difference : difference;
-      if (2n * delta > BigInt(Math.max(x.width, x.height))) return false;
-      images++;
-    } else return false;
+      if (2n * delta > BigInt(Math.max(x.width, x.height))) return;
+      images.push({ blockIndex: i, original: x, echoed: y });
+    } else return;
   }
   // The CLI cannot originate image content; its denial/loss changes kinds or
   // accompanying text. This is not a defense against adversarial image swapping.
-  return images > 0;
+  return images.length ? images : undefined;
 }

@@ -21,7 +21,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { parseLine } from "./stream-parser.js";
 import {
-  matchesDerivativeImages,
+  receiptImageDerivatives,
   receiptImageHeader,
 } from "./receipt-image.js";
 import { errorTruncation } from "./receipt-error.js";
@@ -140,7 +140,7 @@ const ONE_HOUR_CACHE_TTL_MS = 60 * 60_000;
 /** Grace after ending stdin before a still-running CLI is SIGKILLed. */
 const EXIT_GRACE_MS = 500;
 /** Grace after an interrupt for the CLI to persist the turn and emit result. */
-const INTERRUPT_GRACE_MS = 2_000;
+export const INTERRUPT_GRACE_MS = 2_000;
 
 let controlSeq = 0;
 
@@ -275,10 +275,11 @@ export class CliProcess implements HandoffTarget {
   /** True when proxied handoffs are on for this process. */
   readonly allowHandoff: boolean;
   readonly getStderr: () => string;
+  private readonly onNotice?: (message: string) => void;
   /** Pi history acknowledged by this disposable process, never a second ledger. */
   piHistory?: { length: number; hash: string };
   /** One settled failed episode that Pi may omit before its native retry. */
-  recoverableFailure?: { hash: string; retry: boolean };
+  recoverableFailure?: { hash: string };
   /**
    * The thinking the CLI will use for its next user turn: the spawn flags,
    * then every change `applyThinking` got acknowledged.
@@ -364,6 +365,7 @@ export class CliProcess implements HandoffTarget {
       getStderr: () => string;
       thinking?: CliThinking;
       ledger?: RequestLedger;
+      onNotice?: (message: string) => void;
     },
   ) {
     this.proc = proc;
@@ -373,6 +375,7 @@ export class CliProcess implements HandoffTarget {
     this.signature = options.signature;
     this.allowHandoff = options.allowHandoff;
     this.getStderr = options.getStderr;
+    this.onNotice = options.onNotice;
     this.thinking = options.thinking ?? { kind: "default" };
 
     if (this.allowHandoff) registerHandoffTarget(this.cliSessionId, this);
@@ -510,14 +513,18 @@ export class CliProcess implements HandoffTarget {
         sameError && !sameContent
           ? errorTruncation(receipt.result, block.content)
           : undefined;
-      if (
-        !sameError ||
-        (!sameContent &&
-          !matchesTrimmedErrorEcho(receipt.result, block.content) &&
-          !matchesFlattenedErrorEcho(receipt.result, block.content) &&
-          !truncation &&
-          !matchesDerivativeImages(expectedContent, observedContent))
-      ) {
+      const normalizedError =
+        sameError &&
+        !sameContent &&
+        (matchesTrimmedErrorEcho(receipt.result, block.content) ||
+          matchesFlattenedErrorEcho(receipt.result, block.content));
+      const images =
+        sameError && !sameContent && !normalizedError
+          ? receiptImageDerivatives(expectedContent, observedContent)
+          : undefined;
+      if (truncation)
+        this.ledger?.toolResultLoss(block.tool_use_id, truncation);
+      if (!sameError || (!sameContent && !normalizedError && !images)) {
         // A same-ID generic denial is not the Pi result, even for isError=true.
         const expected = receiptMetadata(
           receipt.result.content,
@@ -544,8 +551,24 @@ export class CliProcess implements HandoffTarget {
         });
         return;
       }
-      if (truncation)
-        this.ledger?.toolResultLoss(block.tool_use_id, truncation);
+      if (normalizedError)
+        this.ledger?.toolResultErrorNormalized(block.tool_use_id);
+      if (images) {
+        this.ledger?.toolResultImageDerivative(block.tool_use_id, images);
+        for (const { original, echoed } of images) {
+          const action =
+            original.width === echoed.width && original.height === echoed.height
+              ? "re-encoded"
+              : "resized";
+          const notice = `Claude Code ${action} a tool-result image (${original.width}×${original.height} → ${echoed.width}×${echoed.height}); headers checked only, not pixel identity.`;
+          try {
+            if (this.onNotice) this.onNotice(notice);
+            else console.warn(notice);
+          } catch {
+            console.warn(notice);
+          }
+        }
+      }
       this.deliveryWaiters.delete(block.tool_use_id);
       receipt.settle(true);
     }
@@ -701,7 +724,7 @@ export class CliProcess implements HandoffTarget {
     // not answered yet. Anything else — an id from a sub-agent's nested block,
     // a replayed id, a value invented by whoever reached the socket — is
     // refused. It used to land in `pending`, where nothing would ever deliver
-    // a result for it and the caller blocked until the MCP timeout (an hour).
+    // a result for it and the caller stayed blocked.
     if (!this.awaiting.has(id) && !this.ready.has(id)) {
       call.respond(errorResult(UNMATCHED_CALL_MESSAGE));
       return;

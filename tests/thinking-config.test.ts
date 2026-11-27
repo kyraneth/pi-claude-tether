@@ -1,9 +1,18 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import {
+  getSupportedThinkingLevels,
+  normalizeContext,
+  type Usage,
+} from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext as clampInstalledContext } from "../src/context-room";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { DEFAULT_THINKING_BUDGETS } from "@earendil-works/pi-ai/api/simple-options";
+import {
+  clampMaxTokensToContext,
+  DEFAULT_THINKING_BUDGETS,
+} from "@earendil-works/pi-ai/api/simple-options";
 import {
   resolveCliThinking,
+  resolveCliGeneration,
   thinkingSpawnArgs,
   thinkingControls,
   sameThinking,
@@ -28,6 +37,103 @@ const enabled = (
   effort: string,
   display = "summarized",
 ): CliThinking => ({ kind: "enabled", budgetTokens, effort, display }) as any;
+
+describe("CLI output ceiling", () => {
+  it("leaves default adaptive output untouched and forwards distinct explicit caps", () => {
+    const context = { messages: [] };
+    for (const cap of [undefined, 1, 128])
+      expect(
+        resolveCliGeneration(sonnet5, context, "high", undefined, cap)
+          .maxOutputTokens,
+      ).toBe(cap);
+  });
+  it("counts system declarations before clamping explicit output tokens", () => {
+    const model = { ...sonnet5, contextWindow: 6000 };
+    const context = {
+      messages: [
+        { role: "system", content: "x".repeat(6000) },
+        { role: "user", content: "question" },
+      ],
+    };
+    const expected = clampMaxTokensToContext(model, context as any, 1280);
+    expect(expected).toBeLessThan(1280);
+    expect(
+      resolveCliGeneration(model, context, "high", undefined, 1280)
+        .maxOutputTokens,
+    ).toBe(expected);
+    expect(
+      resolveCliGeneration(
+        model,
+        {
+          systemPrompt: context.messages[0].content,
+          messages: [context.messages[1]],
+        },
+        "high",
+        undefined,
+        1280,
+      ).maxOutputTokens,
+    ).toBe(expected);
+  });
+  it("matches Pi's context estimate for tool changes, image results and reported usage", () => {
+    const model = { ...sonnet5, contextWindow: 9000 };
+    const usage: Usage = {
+      totalTokens: 400,
+      input: 100,
+      output: 50,
+      cacheRead: 200,
+      cacheWrite: 50,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    for (const [timestamp, stopReason] of [
+      [2, "toolUse"], [0, "toolUse"], [2, "error"], [2, "aborted"],
+    ] as const) {
+      const context = normalizeContext({
+        messages: [
+          { role: "user", content: "Initial prompt", timestamp: 1 },
+          {
+            role: "assistant", timestamp, stopReason, usage,
+            api: model.api, provider: model.provider, model: model.id,
+            content: [
+              { type: "thinking", thinking: "Plan" },
+              { type: "toolCall", id: "a", name: "inspect", arguments: { crop: true } },
+            ],
+          },
+          {
+            role: "toolResult", toolCallId: "a", toolName: "inspect", isError: false, timestamp: 3,
+            content: [{ type: "image", data: "", mimeType: "image/png" }],
+          },
+          {
+            role: "system", content: "Tool update", toolsRemoved: [{ name: "inspect" }], timestamp: 4,
+            toolsAdded: [{ name: "summarize", description: "New tool", parameters: { type: "object" } }],
+          },
+        ],
+      });
+      expect(clampInstalledContext(model, context, 8192))
+        .toBe(clampMaxTokensToContext(model, context, 8192));
+    }
+  });
+  it("reserves answer room after the native context clamp on a budget model", () => {
+    const model = { ...haiku, maxTokens: 8192, contextWindow: 7000 };
+    const context = { messages: [] };
+    const cap = clampMaxTokensToContext(model, context as any, model.maxTokens);
+    const actual = resolveCliGeneration(
+      model,
+      context,
+      "high",
+      { high: 8000 },
+      2048,
+    );
+    expect(actual.maxOutputTokens).toBe(cap);
+    expect(actual.thinking).toMatchObject({ budgetTokens: cap - 1024 });
+  });
+  it("preserves a small output cap and reports that budget thinking was omitted", () => {
+    expect(resolveCliGeneration(haiku, { messages: [] }, "low", undefined, 512)).toEqual({
+      thinking: { kind: "disabled" },
+      maxOutputTokens: 512,
+      budgetThinkingOmitted: true,
+    });
+  });
+});
 
 describe("resolveCliThinking: parity with pi-ai's Anthropic streamSimple", () => {
   afterEach(() => delete process.env.PI_CLAUDE_TETHER_THINKING_DISPLAY);
@@ -269,15 +375,31 @@ describe("cliThinkingLevelMap: only levels the model has through Claude Code", (
     for (const id of ids) expect(offered(id), id).toEqual(levels.split(" "));
   });
 
-  it("changes pi's catalogue only by dropping minimal on adaptive models", () => {
+  it("drops adaptive minimal and off for documented mandatory-thinking models", () => {
     for (const m of getBuiltinModels("anthropic")) {
       const native = getSupportedThinkingLevels(m as any);
       const ours = offered(m.id);
       const adaptive = (m as any).compat?.forceAdaptiveThinking === true;
       expect(ours, m.id).toEqual(
-        adaptive ? native.filter((l) => l !== "minimal") : native,
+        adaptive
+          ? native.filter(
+              (l) =>
+                l !== "minimal" &&
+                (l !== "off" ||
+                  !/^claude-(?:haiku|opus|sonnet)-5-5(?:$|-)/.test(m.id)),
+            )
+          : native,
       );
     }
+  });
+
+  it("does not advertise off for Haiku 5.5", () => {
+    expect(
+      cliThinkingLevelMap({
+        id: "claude-haiku-5-5",
+        compat: { forceAdaptiveThinking: true },
+      }),
+    ).toMatchObject({ off: null, minimal: null });
   });
 
   /**

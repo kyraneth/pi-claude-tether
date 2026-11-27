@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/process-manager", () => ({
+vi.mock("../src/process-manager", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/process-manager")>()),
   validateCliPresence: vi.fn(() => {
     throw new Error("seeded missing CLI");
   }),
@@ -23,7 +24,7 @@ describe("removed configuration startup diagnostics", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { default: register } = await import("../index");
-    const pi = { on: vi.fn(), registerProvider: vi.fn() };
+    const pi = { on: vi.fn(), registerProvider: vi.fn(), registerCommand: vi.fn() };
     register(pi as any);
     register(pi as any);
     // Delivered at session_start through Pi's notification UI, once.
@@ -53,7 +54,7 @@ describe("removed configuration startup diagnostics", () => {
       "PI_CLAUDE_CLI_ACCOUNT: use PI_CLAUDE_TETHER_ACCOUNT",
     );
     expect(message).toContain(
-      "PI_CLAUDE_CLI_TIMEOUT_MS: use PI_CLAUDE_TETHER_TIMEOUT_MS",
+      "PI_CLAUDE_CLI_TIMEOUT_MS: retired; consult the migration guide (no supported replacement known)",
     );
     expect(message).toContain("PI_CLAUDE_CLI_AUTOCOMPACT: removed");
     expect(message).not.toContain("use PI_CLAUDE_TETHER_AUTOCOMPACT");
@@ -74,7 +75,12 @@ describe("removed configuration startup diagnostics", () => {
 });
 
 describe("removed provider resume gate", () => {
-  async function setup(branch: any[], virtualRegistered = false) {
+  async function setup(
+    branch: any[],
+    virtualRegistered = false,
+    model = { provider: "openai-codex", id: "wrong-fallback" },
+    tetherRegistered = false,
+  ) {
     const { guardRemovedSessionProvider } =
       await import("../src/removed-config");
     const handlers = new Map<string, any>();
@@ -84,12 +90,18 @@ describe("removed provider resume gate", () => {
       appendEntry,
     } as any);
     const ctx = {
-      model: { provider: "openai-codex", id: "wrong-fallback" },
+      model,
       modelRegistry: {
-        find: (provider: string, id: string) =>
-          virtualRegistered && provider === "my-router" && id === "smart"
-            ? { api: "pi-virtual" }
-            : undefined,
+        find: (provider: string, id: string) => {
+          if (virtualRegistered && provider === "my-router" && id === "smart")
+            return { api: "pi-virtual" };
+          if (
+            tetherRegistered &&
+            provider === "pi-claude-tether" &&
+            id === "claude-haiku-5-5"
+          )
+            return { api: "pi-claude-tether" };
+        },
       },
       sessionManager: { getBranch: () => branch },
       ui: { notify: vi.fn() },
@@ -137,12 +149,32 @@ describe("removed provider resume gate", () => {
     },
   );
 
+  it("accepts a registered active tether model before it is recorded in the branch", async () => {
+    const branch = [
+      { type: "model_change", provider: "pi-claude-cli", modelId: "old" },
+    ];
+    const { handlers, ctx, appendEntry } = await setup(
+      branch,
+      false,
+      { provider: "pi-claude-tether", id: "claude-haiku-5-5" },
+      true,
+    );
+    expect(
+      await handlers.get("session_before_compact")({}, ctx),
+    ).toBeUndefined();
+    expect(await handlers.get("input")({}, ctx)).toBeUndefined();
+    await handlers.get("before_agent_start")({}, ctx);
+    expect(ctx.abort).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    expect(appendEntry).not.toHaveBeenCalled();
+  });
+
   it("honors explicit equal-model selection without model_select, permanently across resume and fork", async () => {
     const branch = [
       { type: "model_change", provider: "pi-claude-cli", modelId: "old" },
     ];
     const { handlers, ctx } = await setup(branch);
-    // A configured new-provider default can itself be the automatic fallback.
+    // A tether label alone does not prove that the current model is registered.
     ctx.model = { provider: "pi-claude-tether", id: "new" };
     expect(await handlers.get("input")({}, ctx)).toEqual({ action: "handled" });
     await handlers.get("before_agent_start")({}, ctx);

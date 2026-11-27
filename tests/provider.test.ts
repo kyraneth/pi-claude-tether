@@ -69,7 +69,8 @@ const { MockAssistantMessageEventStream } = vi.hoisted(() => {
   return { MockAssistantMessageEventStream };
 });
 
-vi.mock("@earendil-works/pi-ai", () => ({
+vi.mock("@earendil-works/pi-ai", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@earendil-works/pi-ai")>()),
   AssistantMessageEventStream: MockAssistantMessageEventStream,
   createAssistantMessageEventStream: vi.fn(
     () => new MockAssistantMessageEventStream(),
@@ -244,15 +245,29 @@ describe("streamViaCli", () => {
     ).toContain("REPLACED_SYSTEM_MARKER");
   });
 
-  it("recognizes both new-process and warm-process response boundaries", () => {
+  it("requires a validated initialization and an upstream response boundary", () => {
     expect(
-      isResponseBoundaryFrame({ type: "system", subtype: "init" }, false),
-    ).toBe(true);
+      isResponseBoundaryFrame({ type: "system", subtype: "init" }, true),
+    ).toBe(false);
     expect(isResponseBoundaryFrame({ type: "stream_event" }, false)).toBe(
       false,
     );
     expect(isResponseBoundaryFrame({ type: "stream_event" }, true)).toBe(true);
-    expect(isResponseBoundaryFrame({ type: "result" }, true)).toBe(true);
+    expect(
+      isResponseBoundaryFrame(
+        { type: "stream_event", parent_tool_use_id: "nested" },
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      isResponseBoundaryFrame({ type: "result", subtype: "success" }, true),
+    ).toBe(true);
+    expect(
+      isResponseBoundaryFrame(
+        { type: "result", subtype: "success", error: "429 rate_limit_error" },
+        true,
+      ),
+    ).toBe(false);
   });
 
   it("holds CLI body frames until Pi's response observer settles", async () => {
@@ -305,6 +320,146 @@ describe("streamViaCli", () => {
     expect(
       result._events.some((event: any) => event.type === "text_start"),
     ).toBe(true);
+  });
+
+  it("awaits post-response CLI observers in source order before publishing deltas", async () => {
+    const model = mockModels[0] as any;
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const observer = vi.fn(async (payload: any) => {
+      order.push(payload.event?.type ?? payload.frameType);
+      if (payload.event?.type === "message_start") await gate;
+    });
+    const stream = streamViaCli(
+      model,
+      { messages: [{ role: "user", content: "hi" }] },
+      {
+        onResponse: async () => {
+          order.push("response");
+        },
+        onProviderStreamEvent: observer,
+      } as any,
+    ) as any;
+    await vi.advanceTimersByTimeAsync(0);
+    const child = (spawn as any).mock.results[0].value;
+    const frame = (type: string, event: Record<string, unknown> = {}) => ({
+      type: "stream_event",
+      event: { type, ...event },
+    });
+    child.stdout.write(
+      [
+        { type: "system", subtype: "init" },
+        frame("message_start", { message: { usage: { input_tokens: 1 } } }),
+        { ...frame("content_block_delta"), parent_tool_use_id: "nested" },
+        frame("content_block_start", {
+          index: 0,
+          content_block: { type: "text" },
+        }),
+        frame("content_block_delta", {
+          index: 0,
+          delta: { type: "text_delta", text: "one" },
+        }),
+        frame("content_block_stop", { index: 0 }),
+        frame("message_delta", {
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 1 },
+        }),
+        frame("message_stop"),
+        { type: "result", subtype: "success", usage: { output_tokens: 1 } },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual(["response", "message_start"]);
+    expect(stream._events).toEqual([]);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual([
+      "response",
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop",
+      "result",
+    ]);
+    expect(
+      observer.mock.calls.every(
+        ([row]) =>
+          row.source === "claude-cli-stream-json" &&
+          row.wireFidelity === "cli-stream-json" &&
+          row.missingWireEvents.includes("sse_ping"),
+      ),
+    ).toBe(true);
+    expect(
+      stream._events.filter((row: any) => row.type === "done"),
+    ).toHaveLength(1);
+  });
+
+  it("fails closed when a provider stream observer rejects and retains terminal usage", async () => {
+    const model = mockModels[0] as any;
+    const stream = streamViaCli(
+      model,
+      { messages: [{ role: "user", content: "hi" }] },
+      {
+        onProviderStreamEvent: async () => {
+          throw new Error("rejected frame");
+        },
+      } as any,
+    ) as any;
+    await vi.advanceTimersByTimeAsync(0);
+    const child = (spawn as any).mock.results[0].value;
+    child.stdout.write(
+      [
+        { type: "system", subtype: "init" },
+        {
+          type: "stream_event",
+          event: {
+            type: "message_start",
+            message: { usage: { input_tokens: 3 } },
+          },
+        },
+        {
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text" },
+          },
+        },
+        {
+          type: "stream_event",
+          event: {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "never publish" },
+          },
+        },
+        {
+          type: "result",
+          subtype: "success",
+          usage: { input_tokens: 3, output_tokens: 2 },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n",
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const [terminal] = stream._events;
+    expect(stream._events).toHaveLength(1);
+    expect(terminal).toMatchObject({
+      type: "error",
+      error: {
+        errorMessage: "Pi provider_stream_event handler failed: rejected frame",
+        content: [],
+        usage: { input: 3, output: 2 },
+      },
+    });
   });
 
   it("fails closed without publishing body when Pi's response observer rejects", async () => {
@@ -462,7 +617,7 @@ describe("streamViaCli", () => {
           (event: any) => event.type === "done",
         );
         expect(done.message.stopReason).toBe("toolUse");
-        expect(onRateLimit).not.toHaveBeenCalled();
+        expect(onRateLimit).toHaveBeenCalledTimes(1);
         // Replaying the held tool-use must not reopen an already accepted ID.
         const duplicate = vi.fn();
         dispatchHandoffCall(cliSession, {
@@ -498,6 +653,7 @@ describe("streamViaCli", () => {
             content: [{ type: "text", text: "done" }],
           }),
         );
+        expect(onRateLimit).toHaveBeenCalledTimes(1);
         expect(onRateLimit).toHaveBeenCalledWith({
           status: "allowed",
           marker: "after-handoff",
@@ -656,7 +812,7 @@ describe("streamViaCli", () => {
     expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
   });
 
-  it("aborts with a clean interrupt, then a SIGKILL backstop", async () => {
+  it("drains a clean interrupt result without killing the CLI", async () => {
     const model = mockModels[0] as any;
     const context = {
       messages: [{ role: "user", content: "Hello" }],
@@ -697,6 +853,27 @@ describe("streamViaCli", () => {
 
     proc.stdout.end();
     await vi.advanceTimersByTimeAsync(100);
+  });
+
+  it("ends an aborted turn and kills a CLI that ignores the interrupt", async () => {
+    const controller = new AbortController();
+    streamViaCli(
+      mockModels[0] as any,
+      { messages: [{ role: "user", content: "Hello" }] },
+      { signal: controller.signal },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const proc = (spawn as any).mock.results[0].value;
+
+    controller.abort();
+    await vi.runAllTimersAsync();
+    const terminal =
+      MockAssistantMessageEventStream.mock.instances[0]._events.find(
+        (e: any) => e.type === "error",
+      );
+    expect(terminal?.error.stopReason).toBe("aborted");
+    expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+    proc.stdout.end();
   });
 
   it("routes control_request through handleControlRequest and writes response to stdin", async () => {
@@ -791,7 +968,10 @@ describe("streamViaCli", () => {
     // Preserve `high` rather than remapping it to `max`; Claude Code skills size
     // their sub-agent fan-out from this flag.
     it("passes high effort for high reasoning on Opus, not max", async () => {
-      const args = await spawnedWith(mockModels[1], { reasoning: "high" });
+      const args = await spawnedWith(
+        { ...mockModels[1], compat: { forceAdaptiveThinking: true } },
+        { reasoning: "high" },
+      );
       expect(after(args, "--effort")).toBe("high");
       expect(after(args, "--max-thinking-tokens")).toBe("16384");
     });
@@ -1685,128 +1865,6 @@ describe("streamViaCli", () => {
     });
   });
 
-  describe("inactivity timeout", () => {
-    it("kills subprocess and pushes error after the inactivity window with no output", async () => {
-      const model = mockModels[0] as any;
-      const context = {
-        messages: [{ role: "user", content: "Hello" }],
-      };
-
-      streamViaCli(model, context);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const proc = (spawn as any).mock.results[0].value;
-
-      // Advance timers past the inactivity window without writing to stdout
-      await vi.advanceTimersByTimeAsync(300_000);
-
-      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "error" && e.error,
-      );
-      expect(doneEvent).toBeDefined();
-      expect(doneEvent.error.content).toBeDefined();
-      expect(doneEvent.error.stopReason).toBe("error");
-      expect(doneEvent.error.errorMessage).toEqual(expect.any(String));
-      expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
-
-      // Clean up - end stdout so readline closes
-      proc.stdout.end();
-      await vi.advanceTimersByTimeAsync(100);
-    });
-
-    it("resets timer on each stdout line", async () => {
-      const model = mockModels[0] as any;
-      const context = {
-        messages: [{ role: "user", content: "Hello" }],
-      };
-
-      streamViaCli(model, context);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const proc = (spawn as any).mock.results[0].value;
-
-      // Advance to 290s (inside the 300s window) then write a line
-      await vi.advanceTimersByTimeAsync(290_000);
-
-      // Write a stream event line
-      proc.stdout.write(
-        JSON.stringify({
-          type: "stream_event",
-          event: {
-            type: "message_start",
-            message: { usage: { input_tokens: 10, output_tokens: 0 } },
-          },
-        }) + "\n",
-      );
-      await vi.advanceTimersByTimeAsync(0);
-
-      // Advance another 290s (only 290s since last line) -- should NOT timeout
-      await vi.advanceTimersByTimeAsync(290_000);
-
-      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const doneEvent = mockStream._events.find(
-        (e: any) => e.type === "error" && e.error,
-      );
-      expect(doneEvent).toBeUndefined();
-
-      // Advance the rest of the window since the last line -- NOW should timeout
-      await vi.advanceTimersByTimeAsync(10_000);
-
-      const doneEvent2 = mockStream._events.find(
-        (e: any) => e.type === "error" && e.error,
-      );
-      expect(doneEvent2).toBeDefined();
-      expect(doneEvent2.error.content).toBeDefined();
-
-      // Clean up
-      proc.stdout.end();
-      await vi.advanceTimersByTimeAsync(100);
-    });
-
-    it("clears timer on normal completion", async () => {
-      const model = mockModels[0] as any;
-      const context = {
-        messages: [{ role: "user", content: "Hello" }],
-      };
-
-      streamViaCli(model, context);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const proc = (spawn as any).mock.results[0].value;
-
-      // Write normal result to stdout
-      const lines = [
-        JSON.stringify({
-          type: "stream_event",
-          event: {
-            type: "message_start",
-            message: { usage: { input_tokens: 10, output_tokens: 0 } },
-          },
-        }),
-        JSON.stringify({
-          type: "stream_event",
-          event: { type: "message_stop" },
-        }),
-        JSON.stringify({ type: "result", subtype: "success", result: "ok" }),
-      ];
-      for (const line of lines) {
-        proc.stdout.write(line + "\n");
-      }
-      proc.stdout.end();
-      await vi.advanceTimersByTimeAsync(100);
-
-      // Advance past the window -- should NOT timeout since result was received
-      await vi.advanceTimersByTimeAsync(300_000);
-
-      const mockStream = MockAssistantMessageEventStream.mock.instances[0];
-      const errorEvents = mockStream._events.filter(
-        (e: any) => e.type === "error",
-      );
-      expect(errorEvents).toHaveLength(0);
-    });
-  });
-
   describe("abort before launch", () => {
     it("returns a structured Pi abort without starting a CLI process", async () => {
       const controller = new AbortController();
@@ -2247,16 +2305,96 @@ describe("streamViaCli", () => {
   });
 
   describe("non-success result surfacing", () => {
+    const outputLimitDiagnostic =
+      "API Error: Claude's response exceeded the 256 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.";
+
+    it.each([
+      { maxTokens: 256, diagnostic: outputLimitDiagnostic, stop: "length" },
+      {
+        maxTokens: undefined,
+        diagnostic: outputLimitDiagnostic,
+        stop: "error",
+      },
+      { maxTokens: 512, diagnostic: outputLimitDiagnostic, stop: "error" },
+      {
+        maxTokens: 256,
+        diagnostic: `${outputLimitDiagnostic}; API Error: authentication failed`,
+        stop: "error",
+      },
+    ])(
+      "ends as $stop for maxTokens=$maxTokens and $diagnostic",
+      async ({ maxTokens, diagnostic, stop }) => {
+        streamViaCli(
+          mockModels[0] as any,
+          { messages: [{ role: "user", content: "hi" }] },
+          { maxTokens },
+        );
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(
+          (spawn as any).mock.calls[0][2].env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,
+        ).toBe(maxTokens?.toString());
+        const proc = (spawn as any).mock.results[0].value;
+        for (const event of [
+          { type: "message_start", message: { usage: { input_tokens: 10 } } },
+          {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "" },
+          },
+          {
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: "Partial answer" },
+          },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", usage: { output_tokens: 256 } },
+          { type: "message_stop" },
+        ]) {
+          proc.stdout.write(
+            JSON.stringify({ type: "stream_event", event }) + "\n",
+          );
+        }
+        proc.stdout.write(
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            is_error: true,
+            result: diagnostic,
+            usage: { input_tokens: 40, output_tokens: 1024 },
+          }) + "\n",
+        );
+        proc.stdout.end();
+        await vi.advanceTimersByTimeAsync(100);
+
+        const mockStream = MockAssistantMessageEventStream.mock.instances[0];
+        const terminal = mockStream._events.filter(
+          (e: any) => e.type === "done" || e.type === "error",
+        );
+        expect(terminal).toHaveLength(1);
+        const [event] = terminal;
+        expect(event.type).toBe(stop === "length" ? "done" : "error");
+        expect(event.reason).toBe(stop);
+        const message = event.message ?? event.error;
+        expect(message.stopReason).toBe(stop);
+        expect(message.content).toEqual([
+          { type: "text", text: "Partial answer" },
+        ]);
+        expect(message.usage).toMatchObject({ input: 40, output: 1024 });
+        expect(message.errorMessage).toBe(
+          stop === "length" ? undefined : diagnostic,
+        );
+      },
+    );
+
     function findErrorText(): string {
       const mockStream = MockAssistantMessageEventStream.mock.instances[0];
       const doneEvent = mockStream._events.find(
         (e: any) => e.type === "error" && e.error,
       );
       expect(doneEvent).toBeDefined();
-      return (doneEvent.error.content ?? [])
-        .filter((c: any) => c.type === "text")
-        .map((c: any) => c.text)
-        .join("");
+      expect(doneEvent.error.content).toEqual([]);
+      return doneEvent.error.errorMessage;
     }
 
     it("surfaces result.subtype = 'error_during_execution' as an error", async () => {

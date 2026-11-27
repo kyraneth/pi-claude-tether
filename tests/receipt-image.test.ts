@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { receiptImageHeader, matchesDerivativeImages } from "../src/receipt-image";
+import { receiptImageHeader, receiptImageDerivatives } from "../src/receipt-image";
 import { imageHeader } from "./receipt-image-fixture";
 
 describe("receipt image headers", () => {
@@ -36,8 +36,8 @@ describe("receipt image headers", () => {
   });
   it("compares large PNG dimensions with exact integer cross-products", () => {
     // A portrait counterpart must also work; neither fixed-axis rounding is privileged.
-    expect(matchesDerivativeImages([imageHeader("png", 1001, 2000)], [imageHeader("png", 500, 999)])).toBe(true);
-    expect(matchesDerivativeImages([imageHeader("png", 0xffffffff, 0xfffffffd)], [imageHeader("png", 0xfffffffe, 0xfffffffc)])).toBe(true);
-    expect(matchesDerivativeImages([imageHeader("png", 0xffffffff, 0xfffffffd)], [imageHeader("png", 0xfffffffe, 0xfffffffb)])).toBe(false);
+    expect(receiptImageDerivatives([imageHeader("png", 1001, 2000)], [imageHeader("png", 500, 999)])).toHaveLength(1);
+    expect(receiptImageDerivatives([imageHeader("png", 0xffffffff, 0xfffffffd)], [imageHeader("png", 0xfffffffe, 0xfffffffc)])).toHaveLength(1);
+    expect(receiptImageDerivatives([imageHeader("png", 0xffffffff, 0xfffffffd)], [imageHeader("png", 0xfffffffe, 0xfffffffb)])).toBeUndefined();
   });
 });

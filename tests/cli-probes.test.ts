@@ -5,6 +5,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -54,11 +55,13 @@ import { cliProbe } from "./cli-probe-fixture";
 import register from "../index";
 import { streamViaCli } from "../src/provider";
 import { resetCliProcessesForTests } from "../src/cli-process";
+import { packageLedgerDir } from "../src/data-dir";
+import { flushRequestLedger } from "../src/request-ledger";
 import {
   validateCliPresence,
   verifyContextCli,
   checkTestedCliVersion,
-  resetCliVersionWarningsForTests,
+  resetCliVersionLedgerForTests,
 } from "../src/process-manager";
 
 const model = {
@@ -87,6 +90,7 @@ beforeEach(() => {
   // Filesystem fixture only. All process execution in this file is mocked.
   writeFileSync(binary, "", { mode: 0o700 });
   vi.stubEnv("HOME", home);
+  vi.stubEnv("XDG_STATE_HOME", home);
   vi.stubEnv("PATH", bin);
   (spawnProbe as any).mockImplementation(() => cliProbe());
 });
@@ -174,6 +178,19 @@ describe("CLI probes without adapter deadlines", () => {
     );
     expect(spawn).not.toHaveBeenCalled();
   });
+  it("registers an on-demand doctor command for log-only route facts", async () => {
+    const pi = { on: vi.fn(), registerProvider: vi.fn(), registerCommand: vi.fn() };
+    register(pi as any);
+    const doctor = pi.registerCommand.mock.calls.find(([name]) => name === "claude-doctor")?.[1];
+    expect(doctor).toBeDefined();
+    const notify = vi.fn();
+    await doctor.handler("", { ui: { notify } });
+    const report = notify.mock.calls[0]?.[0];
+    expect(report).toContain("constrained sampling");
+    expect(report).toContain("staged tool catalog");
+    expect(report).toContain("cli_version_unqualified");
+    expect(report).toContain("account_store_migrated");
+  });
   it("presence rejects a non-executable or directory and retains install instructions", () => {
     chmodSync(binary, 0o600);
     expect(validateCliPresence).toThrow(
@@ -193,9 +210,8 @@ describe("CLI probes without adapter deadlines", () => {
     await expect(verifyContextCli()).resolves.toBeUndefined();
     expect(spawnProbe).toHaveBeenCalledTimes(2);
   });
-  it("a newer-than-tested CLI warns once per process and continues", async () => {
-    // Seeded red: without the max check this probe resolves silently.
-    resetCliVersionWarningsForTests();
+  it("a newer-than-tested CLI logs once per process without a warning", async () => {
+    resetCliVersionLedgerForTests();
     const warned: string[] = [];
     const spy = vi
       .spyOn(console, "warn")
@@ -217,10 +233,15 @@ describe("CLI probes without adapter deadlines", () => {
       spy.mockRestore();
     }
     expect(spawnProbe).toHaveBeenCalledTimes(2);
-    expect(warned.filter((w) => w.includes("9.9.9"))).toHaveLength(1);
+    expect(warned).toEqual([]);
+    await flushRequestLedger();
+    const rows = readFileSync(join(packageLedgerDir(), "retire.log"), "utf8")
+      .trim().split("\n").map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.type === "cli_version_unqualified"))
+      .toEqual([expect.objectContaining({ version: "9.9.9" })]);
   });
   it("PI_CLAUDE_TETHER_STRICT_VERSION=1 refuses a newer-than-tested CLI", async () => {
-    resetCliVersionWarningsForTests();
+    resetCliVersionLedgerForTests();
     vi.stubEnv("PI_CLAUDE_TETHER_STRICT_VERSION", "1");
     (spawnProbe as any).mockImplementationOnce(() =>
       cliProbe("9.9.9 (Claude Code)"),
@@ -230,7 +251,7 @@ describe("CLI probes without adapter deadlines", () => {
     );
   });
   it("a tested CLI probes silently", async () => {
-    resetCliVersionWarningsForTests();
+    resetCliVersionLedgerForTests();
     const spy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       await verifyContextCli();
@@ -240,7 +261,7 @@ describe("CLI probes without adapter deadlines", () => {
     expect(spy).not.toHaveBeenCalled();
   });
   it("checkTestedCliVersion ignores unparseable output (the floor already threw)", () => {
-    resetCliVersionWarningsForTests();
+    resetCliVersionLedgerForTests();
     expect(() => checkTestedCliVersion("unknown")).not.toThrow();
   });
   it.each([false, true])(

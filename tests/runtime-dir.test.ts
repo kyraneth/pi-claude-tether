@@ -112,7 +112,7 @@ it("stages searchable 0700 runtime directories and readable 0600 files under res
   const { configPath } = writeMcpConfig([]);
   const sessionPath = writeSessionMcpConfig("umask-test", schemaPath);
   const secretPath = handoffSecretFile();
-  expect(schemaPath.endsWith("/mcp-schemas.json")).toBe(true);
+  expect(schemaPath).toMatch(/mcp-schemas-[a-f0-9]{64}\.json$/);
   expect(JSON.parse(readFileSync(schemaPath, "utf8"))).toEqual([]);
   for (const path of [schemaPath, configPath, sessionPath, secretPath]) {
     expect(statSync(path).mode & 0o777).toBe(0o600);

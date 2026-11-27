@@ -36,6 +36,7 @@ import {
   failoverLine,
 } from "../src/account-command";
 import { packageLedgerDir } from "../src/data-dir";
+import { flushRequestLedger } from "../src/request-ledger";
 import { plainCliOutput } from "../src/account-login";
 let home: string;
 beforeEach(() => {
@@ -213,7 +214,7 @@ describe("settings file location and failover command", () => {
     );
   });
 
-  it("moves a 0.12.0 store once and never reads the old path again", () => {
+  it("logs a successful 0.12.0 store move without a startup notice", async () => {
     takeStartupNotices();
     mkdirSync(dirname(legacyAccountsPath()), { recursive: true });
     writeFileSync(
@@ -223,9 +224,10 @@ describe("settings file location and failover command", () => {
     migrateAccountsStore();
     expect(existsSync(legacyAccountsPath())).toBe(false);
     expect(readAccounts()).toEqual({ accounts: [{ name: "b" }], default: "b" });
-    expect(takeStartupNotices().join("\n")).toMatch(
-      /Moved Claude account settings/,
-    );
+    expect(takeStartupNotices()).toEqual([]);
+    await flushRequestLedger();
+    expect(readFileSync(join(packageLedgerDir(), "retire.log"), "utf8"))
+      .toContain('"type":"account_store_migrated"');
     // A later old file is ignored, named in a notice, and left in place.
     writeFileSync(
       legacyAccountsPath(),

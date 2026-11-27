@@ -98,7 +98,7 @@ export async function main() {
     if (!lstatSync(absolute).isFile() || bytes.length !== file.bytes || hash(bytes) !== file.sha256) throw new Error('Manifest bytes changed during scan');
     const text = file.path + '\n' + new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     for (const found of scanText(text, {})) findings.push({ path: file.path, sha256: file.sha256, ...found });
-    for (const kind of policy?.scan(text) ?? []) findings.push({ path: file.path, sha256: file.sha256, kind });
+    for (const kind of policy?.scan(text, { path: file.path }) ?? []) findings.push({ path: file.path, sha256: file.sha256, kind });
   }
   // npm's payload must be a byte-identical subset of precisely the scanned tree.
   const pack = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8' }))[0];

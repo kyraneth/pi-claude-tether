@@ -25,8 +25,7 @@ export const MCP_PREFIX = "mcp__";
  * `response`, and allow decisions carry `updatedInput` (the tool input,
  * passed through unmodified). The 1.x shape (`request_id` at the top level)
  * is silently ignored by 2.1.x — the CLI keeps waiting for an answer and
- * the episode stalls until the inactivity timer kills it, which surfaced
- * as truncated multi-cycle turns. Verified against claude 2.1.237.
+ * the episode stalls. Verified against claude 2.1.237.
  */
 interface ControlResponse {
   type: "control_response";

@@ -7,6 +7,63 @@ export function historyHash(messages: any[]): string {
   return projectionHash(replayPiMessages(messages));
 }
 
+/** Counts losses at the Claude CLI cold-import boundary, never their contents. */
+export function summarizeReimportDegradation(
+  messages: any[],
+  declarations = messages,
+) {
+  const summary = {
+    flattenedRoles: 0,
+    adjacentUserTurns: 0,
+    omittedSignedThinkingBlocks: 0,
+    omittedRedactedThinkingBlocks: 0,
+    collapsedMidConvoSystemMessages: 0,
+    collapsedMidConvoToolChanges: 0,
+    omittedHistoricalEffortTransitions: 0,
+  };
+  let previousRole: string | undefined;
+  let previousEffort: string | undefined;
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    if (message.role === "user" && previousRole === "user")
+      summary.adjacentUserTurns++;
+    previousRole = message.role;
+    if (message.role === "assistant" || message.role === "toolResult")
+      summary.flattenedRoles++;
+    if (message.role !== "assistant") continue;
+    if (
+      typeof message.providerThinkingLevel === "string" &&
+      message.providerThinkingLevel
+    ) {
+      if (
+        previousEffort !== undefined &&
+        previousEffort !== message.providerThinkingLevel
+      )
+        summary.omittedHistoricalEffortTransitions++;
+      previousEffort = message.providerThinkingLevel;
+    }
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block.type !== "thinking") continue;
+      if (block.redacted === true) summary.omittedRedactedThinkingBlocks++;
+      else if (
+        typeof block.thinkingSignature === "string" &&
+        block.thinkingSignature
+      )
+        summary.omittedSignedThinkingBlocks++;
+    }
+  }
+  for (const message of declarations.slice(1)) {
+    if (message.role !== "system") continue;
+    summary.collapsedMidConvoSystemMessages++;
+    if (message.toolsAdded?.length || message.toolsRemoved?.length)
+      summary.collapsedMidConvoToolChanges++;
+  }
+  return summary;
+}
+export type ReimportDegradation = ReturnType<
+  typeof summarizeReimportDegradation
+>;
+
 /** Import in order, including every image and tool result. Never replay thinking. */
 export function replayPiMessages(messages: any[]): any[] {
   const blocks: any[] = [];
@@ -16,7 +73,11 @@ export function replayPiMessages(messages: any[]): any[] {
       text:
         message.role === "toolResult"
           ? `TOOL RESULT (${message.toolName}, id=${message.toolCallId}, error=${!!message.isError}):`
-          : `${message.role.toUpperCase()}:`,
+          : message.role === "assistant" &&
+              (message.stopReason === "aborted" ||
+                message.stopReason === "error")
+            ? `ASSISTANT (${message.stopReason}):`
+            : `${message.role.toUpperCase()}:`,
     });
     const content =
       typeof message.content === "string"
@@ -32,7 +93,11 @@ export function replayPiMessages(messages: any[]): any[] {
       else if (b.type === "toolCall")
         blocks.push({
           type: "text",
-          text: `TOOL CALL ${b.name} id=${b.id}: ${JSON.stringify(b.arguments)}`,
+          text:
+            `TOOL CALL ${b.name} id=${b.id}: ${JSON.stringify(b.arguments)}` +
+            (b.argumentsError !== undefined
+              ? `; argumentsError=${JSON.stringify(b.argumentsError)}`
+              : ""),
         });
     }
   }

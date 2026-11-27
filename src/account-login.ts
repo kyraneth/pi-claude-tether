@@ -74,9 +74,8 @@ export async function accountAuth(
         );
         askForCode();
       }
-      // Observed official-CLI line (§3.2 of the login prior art): it keeps
-      // stdin open after a malformed paste. Surface that rejection and let
-      // the user retry or cancel; do not impose a deadline or retry limit.
+      // The CLI keeps stdin open after rejecting a malformed login code.
+      // Surface that rejection and let the user retry or cancel.
       const rejection =
         "Invalid code. Please make sure the full code was copied.";
       const at = clean.lastIndexOf(rejection);

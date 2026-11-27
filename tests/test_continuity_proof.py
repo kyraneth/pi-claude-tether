@@ -1,4 +1,4 @@
-"""Qualification rejects missing or divergent native accounting, not just PID counts."""
+"""Continuity proof qualification checks over synthetic inputs."""
 import base64
 import copy
 import importlib.util
@@ -13,6 +13,28 @@ spec = importlib.util.spec_from_file_location(
 )
 proof = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proof)
+
+
+class PiVersionQualification(unittest.TestCase):
+    def test_installed_fallback_uses_shipped_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "package.json").write_text(json.dumps({
+                "devDependencies": {"@earendil-works/pi-coding-agent": "1.5.2"},
+            }))
+            for version in ("1.5.2", "1.5.10"):
+                with self.subTest(version=version):
+                    proof.check_pi_version(source, version, 0, None)
+            for version in ("1.4.9", "1.5.1", "1.6.0", "2.5.2", "1.5.3-rc.1"):
+                with self.subTest(version=version), self.assertRaisesRegex(RuntimeError, "Required Pi 1.5.2"):
+                    proof.check_pi_version(source, version, 0, None)
+            with self.assertRaises(RuntimeError):
+                proof.check_pi_version(source, "1.5.2", 1, None)
+
+    def test_owned_engine_still_requires_exact_version(self):
+        proof.check_pi_version(None, "1.5.2", 0, "1.5.2")
+        with self.assertRaisesRegex(RuntimeError, "Required Pi 1.5.2"):
+            proof.check_pi_version(None, "1.5.3", 0, "1.5.2")
 
 
 class AccountingQualification(unittest.TestCase):

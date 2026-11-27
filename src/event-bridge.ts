@@ -58,6 +58,8 @@ export interface EventBridge {
    * any stream pathology kept it out of the bridged content.
    */
   applyResult(result: ClaudeResultMessage): void;
+  /** Publish only the answer safety net, after the provider accepts the result. */
+  applyResultText(answer: string | undefined): void;
   getOutput(): AssistantMessage;
 }
 
@@ -141,6 +143,7 @@ export function createEventBridge(
     cache_creation_input_tokens: 0,
   };
   let cycleUsage: ClaudeUsage = {};
+  let cumulativeCacheWrite1h: number | undefined;
   /**
    * Context size of the most recent cycle — what the model actually saw on
    * its last call, which is NOT the episode's summed usage.
@@ -210,6 +213,11 @@ export function createEventBridge(
     output.usage.cacheWrite =
       cumulativeUsage.cache_creation_input_tokens +
       (cycleUsage.cache_creation_input_tokens ?? 0);
+    const cycleCacheWrite1h =
+      cycleUsage.cache_creation?.ephemeral_1h_input_tokens;
+    if (cumulativeCacheWrite1h !== undefined || cycleCacheWrite1h !== undefined)
+      output.usage.cacheWrite1h =
+        (cumulativeCacheWrite1h ?? 0) + (cycleCacheWrite1h ?? 0);
     // Latch the newest cycle we have numbers for. `applyResult` clears
     // cycleUsage, so a zero here means "no fresher figure", never "empty
     // context" — the last latched value must survive.
@@ -270,6 +278,7 @@ export function createEventBridge(
           cycleUsage.cache_read_input_tokens ?? 0;
         cumulativeUsage.cache_creation_input_tokens +=
           cycleUsage.cache_creation_input_tokens ?? 0;
+        cumulativeCacheWrite1h = output.usage.cacheWrite1h;
         cycleUsage = {};
         cycle++;
         handleMessageStart(event);
@@ -320,22 +329,23 @@ export function createEventBridge(
         contentIndex: block.contentIndex,
         partial: output,
       });
-    } else if (blockType === "thinking") {
-      // Deliberately NOT materialized yet. Several Claude models (verified:
-      // fable-5, opus-5, sonnet-5 at effort medium; haiku-4-5 is the
-      // exception) stream ENCRYPTED thinking: a multi-kilobyte
-      // signature_delta with no thinking_delta at all. Materializing on
-      // start produced a thinking block with no text, which front-ends
-      // faithfully rendered as an empty "thought". The block is created on
-      // the first plaintext delta and dropped at block_stop if none arrives.
+    } else if (blockType === "thinking" || blockType === "redacted_thinking") {
+      const redacted = blockType === "redacted_thinking";
       const block: TrackedContentBlock = {
         type: "thinking",
-        text: "",
+        text: redacted
+          ? "[Reasoning redacted]"
+          : (event.content_block?.thinking ?? ""),
         index: event.index ?? 0,
         cycle,
         contentIndex: -1,
       };
       blocks.push(block);
+      const signature = redacted
+        ? event.content_block?.data
+        : event.content_block?.signature;
+      if (redacted || block.text || signature)
+        materializeThinking(block, signature, redacted);
     } else if (blockType === "tool_use") {
       const claudeName = event.content_block!.name!;
 
@@ -386,19 +396,19 @@ export function createEventBridge(
     return idx === -1 ? undefined : blocks[idx];
   }
 
-  /**
-   * Create the pi content block for a thinking block that has now proven it
-   * carries plaintext. Encrypted thinking never reaches this path, so it
-   * never becomes an empty "thought" downstream.
-   */
-  function materializeThinking(block: TrackedContentBlock): void {
+  /** Materialize only plaintext or opaque reasoning that Pi can preserve. */
+  function materializeThinking(
+    block: TrackedContentBlock,
+    signature = "",
+    redacted = false,
+  ): void {
     block.contentIndex = output.content.length;
     output.content.push({
       type: "thinking" as const,
-      thinking: "",
-      thinkingSignature: block.pendingSignature ?? "",
+      thinking: block.text,
+      thinkingSignature: signature,
+      ...(redacted ? { redacted: true as const } : {}),
     });
-    block.pendingSignature = undefined;
     stream.push({
       type: "thinking_start",
       contentIndex: block.contentIndex,
@@ -425,14 +435,8 @@ export function createEventBridge(
       deltaType === "thinking_delta" &&
       event.delta!.thinking != null
     ) {
-      if (block.type !== "thinking") return;
-      // Empty thinking_delta events accompany encrypted thinking (verified
-      // on sonnet-5): they carry no plaintext, so they must not bring a
-      // thinking block into existence.
-      if (block.contentIndex === -1) {
-        if (event.delta!.thinking.length === 0) return;
-        materializeThinking(block);
-      }
+      if (block.type !== "thinking" || !event.delta!.thinking) return;
+      if (block.contentIndex === -1) materializeThinking(block);
       block.text += event.delta!.thinking;
       (output.content[block.contentIndex] as ThinkingContent).thinking =
         block.text;
@@ -471,12 +475,9 @@ export function createEventBridge(
       deltaType === "signature_delta" &&
       event.delta!.signature != null
     ) {
-      if (block.type !== "thinking") return;
+      if (block.type !== "thinking" || !event.delta!.signature) return;
       if (block.contentIndex === -1) {
-        // Signature before (or without) any plaintext: hold it in case
-        // plaintext follows. If it never does, the block is dropped.
-        block.pendingSignature =
-          (block.pendingSignature ?? "") + event.delta!.signature;
+        materializeThinking(block, event.delta!.signature);
         return;
       }
       const contentBlock = output.content[
@@ -494,8 +495,7 @@ export function createEventBridge(
     if (idx === -1) return;
     const block = blocks[idx];
 
-    // Encrypted thinking: signature only, no plaintext. Drop it rather than
-    // emit a content block with nothing to show.
+    // Neither plaintext nor an opaque payload arrived.
     if (block.type === "thinking" && block.contentIndex === -1) {
       blocks.splice(idx, 1);
       return;
@@ -585,6 +585,11 @@ export function createEventBridge(
       if (usage.cache_creation_input_tokens != null)
         cycleUsage.cache_creation_input_tokens =
           usage.cache_creation_input_tokens;
+      if (usage.cache_creation?.ephemeral_1h_input_tokens != null)
+        cycleUsage.cache_creation = {
+          ...cycleUsage.cache_creation,
+          ...usage.cache_creation,
+        };
       recomputeUsage();
     }
   }
@@ -613,13 +618,22 @@ export function createEventBridge(
       cumulativeUsage.cache_creation_input_tokens =
         totals.cache_creation_input_tokens ??
         cumulativeUsage.cache_creation_input_tokens;
+      const reported1h =
+        result.usage?.cache_creation?.ephemeral_1h_input_tokens;
+      cumulativeCacheWrite1h =
+        reported1h == null
+          ? output.usage.cacheWrite1h
+          : Math.max(output.usage.cacheWrite1h ?? 0, reported1h);
       cycleUsage = {};
       recomputeUsage();
     }
 
-    // Safety net: whatever ended the SSE stream early, the result envelope
-    // carries the episode's final answer — never let it be lost.
-    const finalText = (result.result ?? "").trim();
+    applyResultText(result.result);
+  }
+
+  // A confirmed success envelope can contain text the stream did not finish.
+  function applyResultText(answer: string | undefined): void {
+    const finalText = (answer ?? "").trim();
     if (finalText) {
       const streamedText = output.content
         .filter((c): c is TextContent => c.type === "text")
@@ -636,6 +650,7 @@ export function createEventBridge(
     handleEvent,
     appendMarker: appendTextBlock,
     applyResult,
+    applyResultText,
     getOutput: () => output,
   };
 }

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.13.2 — 2026-11-26
+
+- Keep routine Claude compatibility notices in the request log and `/claude-doctor`; turn warnings still appear in Pi.
+
+## 0.13.1 — 2026-11-25
+
+- Fix a startup error that prevented Pi 1.6.1 from loading the installed extension.
+
+## 0.13.0 — 2026-11-25
+
+- Late output from a detached Claude session can no longer appear in the next answer. When you steer a running turn, Pi waits for Claude to acknowledge the new input before accepting its answer.
+- Each request uses its own tool schemas and checks which tools Claude Code actually loaded. If the CLI cannot enforce a tool’s strict argument schema, Pi warns once per session and continues. Set `PI_CLAUDE_TETHER_STRICT=1` to refuse instead.
+- Failed turns now retain reported token usage. Subscription exhaustion is reported separately from temporary rate limits that Pi can retry.
+- If Claude Code truncates the middle of a tool error, the tether reimports the original text instead of accepting the shortened copy. It also warns when an image returned by a tool was transformed in transit.
+- Pi preserves opaque and redacted thinking records and reports the effort sent to adaptive-thinking models. When Claude Code hits the requested output limit, Pi keeps the partial answer and reports a length stop. If the requested thinking budget cannot fit alongside the answer, Pi drops that budget and tells you.
+- Requests that disable prompt caching no longer reuse or displace a parked session. Requests without tools skip tool setup.
+- Pi’s provider hooks can now observe Claude Code’s stream events after the tether checks that they belong to the active turn. These are CLI events, not raw HTTP events.
+- When a new CLI process needs to reimport the conversation, the tether preserves the order, role labels and tool failures and counts what it cannot carry over. Context-room estimates also account for the original Pi tool declarations.
+
+## 0.12.3 — 2026-11-23
+
+- Claude rate-limit notices now appear as readable text in Pi’s footer instead of raw JSON.
+- Resuming an older session no longer cancels compaction when the active model already uses the Claude tether.
+- Clarified a comment about the sign-in flow.
+
+## 0.12.2 — 2026-11-20
+
+- Removed the tether’s five-minute silence timeout and its override. A silent turn keeps running until Claude finishes, the CLI exits, or you press Stop.
+- Long Pi tools no longer trigger Claude Code’s hidden follow-up at the default 30-minute stdio idle limit. The tether disables that idle watchdog by default for Pi MCP tools and keeps the handoff parked within the existing one-hour default budget.
+- update-cli.sh from an installed package no longer demands Pi 1.4.0: the stub proof accepts stable Pi patches at or above the package's pinned Pi version in the same series.
+
 ## 0.12.1 — 2026-11-10
 
 - Failover no longer needs a shell variable: `/claude-accounts failover on|off` stores it in the settings file and applies from the next turn. `PI_CLAUDE_TETHER_FAILOVER` remains an optional per-process override and now accepts Pi's boolean words (`1`/`true`/`yes`, `0`/`false`/`no`); any other value is ignored with a notice instead of silently turning failover off. `/claude-accounts` shows which setting decided.
@@ -35,7 +66,7 @@ export PI_CLAUDE_TETHER_ACCOUNTS="${PI_CLAUDE_TETHER_ACCOUNTS:-default,b}"
 export PI_CLAUDE_TETHER_FAILOVER="${PI_CLAUDE_TETHER_FAILOVER:-1}"
 ```
 
-Remove their old `PI_CLAUDE_CLI_ACCOUNTS` / `PI_CLAUDE_CLI_FAILOVER` definitions and start Pi from a new shell: an already open shell, or a tmux session's saved environment, keeps the old values. (0.12.1 makes these exports optional; see above.) For any optional exports, replace the `PI_CLAUDE_CLI_` prefix with `PI_CLAUDE_TETHER_` for these supported suffixes: `ACCOUNT`, `ACCOUNTS`, `FAILOVER`, `ALLOW_USAGE_CREDITS`, `HANDOFF_PROXY`, `HANDOFF_WAIT_MS`, `KEEPALIVE_MS`, `SETTINGS`, `STATE_DIR`, `STRICT_VERSION`, `THINKING_DISPLAY`, `TIMEOUT_MS`. No old variable is read as configuration. Remove the old `CONTEXT` switch instead of renaming it; there is no legacy mode to select. Remove the legacy-only `PI_CLAUDE_CLI_SYSTEM_PROMPT`, `PI_CLAUDE_CLI_AUTOCOMPACT`, `PI_CLAUDE_CLI_HERMETIC`, `PI_CLAUDE_CLI_STRICT_MCP`, `PI_CLAUDE_CLI_EPHEMERAL`, `PI_CLAUDE_CLI_TOOL_RESULTS`, `PI_CLAUDE_CLI_NO_AGENT_WAIT` and `PI_CLAUDE_CLI_AGENT_WAIT_MS` exports; their renamed spellings are not supported either. Pi always supplies isolation, owns compaction and executes tools.
+Remove their old `PI_CLAUDE_CLI_ACCOUNTS` / `PI_CLAUDE_CLI_FAILOVER` definitions and start Pi from a new shell: an already open shell, or a tmux session's saved environment, keeps the old values. (0.12.1 makes these exports optional; see above.) For any optional exports, replace the `PI_CLAUDE_CLI_` prefix with `PI_CLAUDE_TETHER_` for these supported suffixes: `ACCOUNT`, `ACCOUNTS`, `FAILOVER`, `ALLOW_USAGE_CREDITS`, `HANDOFF_PROXY`, `HANDOFF_WAIT_MS`, `KEEPALIVE_MS`, `SETTINGS`, `STATE_DIR`, `STRICT_VERSION`, `THINKING_DISPLAY`. No old variable is read as configuration. Remove the old `CONTEXT` switch instead of renaming it; there is no legacy mode to select. Remove the legacy-only `PI_CLAUDE_CLI_SYSTEM_PROMPT`, `PI_CLAUDE_CLI_AUTOCOMPACT`, `PI_CLAUDE_CLI_HERMETIC`, `PI_CLAUDE_CLI_STRICT_MCP`, `PI_CLAUDE_CLI_EPHEMERAL`, `PI_CLAUDE_CLI_TOOL_RESULTS`, `PI_CLAUDE_CLI_NO_AGENT_WAIT` and `PI_CLAUDE_CLI_AGENT_WAIT_MS` exports; their renamed spellings are not supported either. Pi always supplies isolation, owns compaction and executes tools.
 
 A corrupt `session-map.json` in the state directory now fails closed instead of being ignored, and blocks every Claude turn, including in new sessions, until it is repaired or removed. The error names the state directory; starting a fresh Pi session alone does not clear it.
 

@@ -24,6 +24,9 @@
  * default display is `omitted`.
  */
 
+import { normalizeContext } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "./context-room";
+import type { Api, Context, Model } from "@earendil-works/pi-ai";
 import type {
   ThinkingLevel,
   ThinkingBudgets,
@@ -152,10 +155,12 @@ export function resolveCliThinking(
  * The thinking levels this provider offers for a model: pi's own map, minus
  * what the model does not have through Claude Code.
  *
- * One rung is removed: `minimal` on adaptive models. Those take an effort,
+ * `minimal` is removed on adaptive models. Those take an effort,
  * and the effort ladder starts at `low`, so `minimal` would send exactly the
  * request `low` sends. Budget models keep it, where it is a distinct
- * 1,024-token budget. Everything else is pi's catalogue as is, which was
+ * 1,024-token budget. We also remove `off` on models where Claude Code has
+ * mandatory thinking (Haiku 5.5 live; Opus and Sonnet 5.5 documented).
+ * The rest is pi's catalogue, which was
  * checked against Claude Code's own per-model report (`initialize` ->
  * `models[].supportedEffortLevels`, claude 2.1.283): they agree on every
  * model, including xhigh missing on Opus/Sonnet 4.6 and `off` missing on
@@ -166,12 +171,86 @@ export function resolveCliThinking(
  * it and run fine).
  */
 export function cliThinkingLevelMap(model: {
+  id?: string;
   thinkingLevelMap?: ThinkingLevelMap | null;
   compat?: { forceAdaptiveThinking?: boolean } | null;
 }): ThinkingLevelMap | undefined {
   const map = model.thinkingLevelMap ?? undefined;
   if (model.compat?.forceAdaptiveThinking !== true) return map;
-  return { ...map, minimal: null };
+  const mandatory = /^claude-(?:haiku|opus|sonnet)-5-5(?:$|-)/.test(
+    model.id ?? "",
+  );
+  return { ...map, minimal: null, ...(mandatory ? { off: null } : {}) };
+}
+
+export function usesAdaptiveThinking(model: { compat?: unknown }): boolean {
+  const compat = model.compat;
+  return (
+    !!compat &&
+    typeof compat === "object" &&
+    "forceAdaptiveThinking" in compat &&
+    compat.forceAdaptiveThinking === true
+  );
+}
+
+/** Resolve CLI launch-only output ceiling alongside Pi's thinking policy. */
+export function resolveCliGeneration(
+  model: Model<Api>,
+  context: { messages: any[]; systemPrompt?: string; tools?: any[] },
+  reasoning: ThinkingLevel | undefined,
+  budgets: ThinkingBudgets | undefined,
+  requestedMaxTokens: number | undefined,
+): { thinking: CliThinking; maxOutputTokens?: number; budgetThinkingOmitted?: true } {
+  let thinking = resolveCliThinking(model, reasoning, budgets);
+  if (requestedMaxTokens !== undefined && !Number.isFinite(requestedMaxTokens))
+    throw new Error("maxTokens must be a finite number");
+  const explicit =
+    requestedMaxTokens === undefined
+      ? undefined
+      : Math.max(1, Math.min(model.maxTokens, Math.floor(requestedMaxTokens)));
+  const budgetThinking =
+    thinking.kind === "enabled" && !usesAdaptiveThinking(model) && !!reasoning;
+  if (explicit === undefined && !budgetThinking) return { thinking };
+  const transcript = normalizeContext(context as Context);
+  if (thinking.kind !== "enabled" || !budgetThinking || !reasoning)
+    return {
+      thinking,
+      maxOutputTokens: clampMaxTokensToContext(
+        model,
+        transcript,
+        explicit ?? model.maxTokens,
+      ),
+    };
+  const base = clampMaxTokensToContext(
+    model,
+    transcript,
+    explicit ?? model.maxTokens,
+  );
+  // pi-ai 1.5.0 api/simple-options.ts (adjustMaxTokensForThinking):
+  // add the selected budget to the base ceiling, then leave room for the answer.
+  const ceiling = Math.min(base + thinking.budgetTokens, model.maxTokens);
+  const maxOutputTokens = clampMaxTokensToContext(model, transcript, ceiling);
+  const budgetTokens = Math.min(
+    thinking.budgetTokens,
+    Math.max(0, Math.min(ceiling, maxOutputTokens) - MIN_BUDGET_TOKENS),
+  );
+  if (
+    (explicit !== undefined && explicit < MIN_BUDGET_TOKENS) ||
+    budgetTokens < MIN_BUDGET_TOKENS
+  )
+    return {
+      thinking: resolveCliThinking(model, undefined),
+      maxOutputTokens: base,
+      budgetThinkingOmitted: true,
+    };
+  thinking = { ...thinking, budgetTokens };
+  return {
+    thinking,
+    maxOutputTokens:
+      explicit === undefined && maxOutputTokens === model.maxTokens
+        ? undefined
+        : maxOutputTokens,
+  };
 }
 
 /** CLI flags for a spawn that should start with `thinking`. */

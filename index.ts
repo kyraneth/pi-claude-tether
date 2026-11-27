@@ -39,7 +39,8 @@ import { writeSchemaFile, cleanupMcpConfigFiles } from "./src/mcp-config.js";
 import { startHandoffBroker, stopHandoffBroker } from "./src/handoff-broker.js";
 import { cleanupRuntimeDir } from "./src/runtime-dir.js";
 import { retireAllCliProcesses } from "./src/cli-process.js";
-import { flushRequestLedger } from "./src/request-ledger.js";
+import { flushRequestLedger, RequestLedger } from "./src/request-ledger.js";
+import { routeFactsReport } from "./src/route-facts.js";
 import { claudeCliStatus } from "./src/cli-version.js";
 import { cliThinkingLevelMap } from "./src/thinking-config.js";
 import {
@@ -47,11 +48,7 @@ import {
   cliCatalogModels,
 } from "./src/cli-catalog.js";
 import { rewriteOverflowMessage } from "./src/overflow.js";
-import {
-  buildRateLimitPayload,
-  rateLimitIdentity,
-  withAccount,
-} from "./src/rate-limit.js";
+import { formatRateLimitStatus } from "./src/rate-limit.js";
 import { piContext } from "./src/pi-context.js";
 import {
   guardRemovedSessionProvider,
@@ -75,8 +72,7 @@ process.on("beforeExit", () => {
 const PROVIDER_ID = "pi-claude-tether";
 
 /**
- * Status key carrying account rate-limit state to the front-end. Neutral
- * (not host-specific) because any pi front-end can read it.
+ * Status key for Pi's human-readable rate-limit notice.
  */
 const RATE_LIMIT_STATUS_KEY = "claude-rate-limit";
 
@@ -85,9 +81,16 @@ const RATE_LIMIT_STATUS_KEY = "claude-rate-limit";
  * so the ctx handed to session_start is kept for its `ui.setStatus`.
  */
 let uiContext:
-  { ui?: { setStatus?(key: string, text?: string): void } } | undefined;
-/** Last payload pushed — the CLI repeats this event on every turn. */
-let lastRateLimitJson: string | undefined;
+  | {
+      hasUI?: boolean;
+      ui?: {
+        setStatus?(key: string, text?: string): void;
+        notify?(message: string, level: "warning"): void;
+      };
+    }
+  | undefined;
+/** Last visible notice — the CLI repeats the event on every turn. */
+let lastRateLimitStatus: string | undefined;
 
 function publishRateLimit(
   info: Record<string, unknown>,
@@ -95,71 +98,29 @@ function publishRateLimit(
 ): void {
   const setStatus = uiContext?.ui?.setStatus;
   if (typeof setStatus !== "function") return;
-  const payload = withAccount(
-    buildRateLimitPayload(info),
-    // The account name rides the status when multiple profiles are declared
-    // (never the config path), so a front-end can show which subscription
-    // answered. Single-profile payloads keep their exact prior shape.
-    account,
-  );
-  // Push only on change: the event repeats every turn, and a status that
-  // rewrites itself constantly is noise for whatever renders it.
-  const identity = rateLimitIdentity(payload);
-  if (identity === lastRateLimitJson) return;
-  lastRateLimitJson = identity;
+  const status = formatRateLimitStatus(info, account);
+  if (status === lastRateLimitStatus) return;
   try {
-    setStatus.call(
-      uiContext!.ui,
-      RATE_LIMIT_STATUS_KEY,
-      JSON.stringify(payload),
-    );
+    setStatus.call(uiContext!.ui, RATE_LIMIT_STATUS_KEY, status);
+    lastRateLimitStatus = status;
   } catch {
     /* never break a turn over a status push */
   }
 }
 
-/** Last staged schema, handed to every spawn; undefined until pi's registry is up. */
-let mcpSchema: { schemaPath: string; version: number } | undefined;
-
-/**
- * Stage pi's custom-tool schemas on first request, then keep them in step
- * with pi's tool registry. Not done at load time: pi.getAllTools() fails
- * while extensions are still loading.
- *
- * Re-checked on EVERY request rather than locked after the first. pi packages
- * register and unregister tools at runtime — pi-mcp-adapter re-registers its
- * `mcp` gateway with a fresh description whenever an MCP server is added,
- * enabled or disabled — and a locked snapshot left the CLI advertising a
- * turn-1 tool surface for the whole session. writeSchemaFile only touches
- * disk when the surface actually changed, so the steady-state cost is one
- * getAllTools() call and a string compare.
- *
- * The CLI reads the schema through --mcp-config at spawn, so a mid-session
- * change lands on the next spawn: the version bump retires a parked process
- * (its tool list is what it advertised at connect time) and the next call
- * resumes the CLI session in a fresh process.
- *
- * Uses warn-don't-block: failure logs a warning but does not
- * prevent the provider from functioning (built-ins still work).
- */
-function ensureMcpSchema(
-  pi: ExtensionAPI,
-  context: Parameters<typeof piContext>[0],
-): { schemaPath: string; version: number } | undefined {
+/** Stage this request's immutable tool catalog for its CLI launch. */
+function ensureMcpSchema(context: Parameters<typeof piContext>[0]) {
   // The request, not the registry, is authoritative: inactive tools stay inactive.
-  const toolDefs = piContext(context).tools.map((t: any) => ({
+  const tools = piContext(context).tools;
+  if (!tools.length) return undefined;
+  const toolDefs = tools.map((t: any) => ({
     name: t.name,
     description: t.description,
     inputSchema: t.parameters,
   }));
-  const { schemaPath, changed, version } = writeSchemaFile(toolDefs);
-  mcpSchema = { schemaPath, version };
-  if (changed) {
-    console.error(
-      `[pi-claude-tether] MCP config generated with ${toolDefs.length} tool(s)`,
-    );
-  }
-  return mcpSchema;
+  const snapshot = writeSchemaFile(toolDefs);
+  if (snapshot.changed) RequestLedger.toolCatalogStaged(toolDefs.length);
+  return snapshot;
 }
 
 /**
@@ -196,6 +157,10 @@ function flushStartupNotices(ctx: unknown): void {
 }
 
 export default function (pi: ExtensionAPI) {
+  pi.registerCommand("claude-doctor", {
+    description: "Show Claude tether route facts and the request ledger path",
+    handler: async (_args, ctx) => ctx.ui.notify(routeFactsReport(), "info"),
+  });
   warnRemovedEnvironment();
   try {
     migrateAccountsStore();
@@ -245,6 +210,9 @@ export default function (pi: ExtensionAPI) {
         cost: model.cost,
         contextWindow: model.contextWindow,
         maxTokens: model.maxTokens,
+        ...(model.compat?.forceAdaptiveThinking
+          ? { compat: { forceAdaptiveThinking: true } }
+          : {}),
         // Best-effort prompt-cache lifetime in seconds per retention tier,
         // the shape Pi 1.4.0 documents (models.md "Prompt Cache Lifetimes")
         // and pi-cache-optimizer writes for anthropic models (short 300,
@@ -282,6 +250,9 @@ export default function (pi: ExtensionAPI) {
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow: entry.contextWindow,
           maxTokens: entry.maxTokens,
+          ...(entry.reasoning
+            ? { compat: { forceAdaptiveThinking: true } }
+            : {}),
           promptCache: { short: 300, long: 3600 },
           thinkingLevelMap: catalogThinkingLevelMap(entry),
         } as (typeof models)[number]);
@@ -316,13 +287,13 @@ export default function (pi: ExtensionAPI) {
       await retireAllCliProcesses("session_start");
       uiContext = ctx as typeof uiContext;
       restoreSessionAccount(ctx);
-      lastRateLimitJson = undefined;
+      lastRateLimitStatus = undefined;
     });
 
     const retire = async (event: { type: string }) => {
       await retireAllCliProcesses(event.type);
       uiContext?.ui?.setStatus?.(RATE_LIMIT_STATUS_KEY, undefined);
-      lastRateLimitJson = undefined;
+      lastRateLimitStatus = undefined;
     };
     pi.on("model_select", retire);
     pi.on("session_shutdown", async (event: { type: string }) => {
@@ -426,12 +397,16 @@ export default function (pi: ExtensionAPI) {
       return streamViaCli(model, context, {
         ...options,
         prepareMcpConfig: async (effectiveContext) => {
-          const schema = ensureMcpSchema(pi, effectiveContext);
-          return schema
-            ? { ...schema, handoffSocket: ensureHandoffSocket() }
-            : undefined;
+          const schema = ensureMcpSchema(effectiveContext);
+          if (schema)
+            return { ...schema, handoffSocket: ensureHandoffSocket() };
         },
         onRateLimit: publishRateLimit,
+        onNotice: (message) => {
+          if (uiContext?.hasUI && uiContext.ui?.notify)
+            uiContext.ui.notify(message, "warning");
+          else console.warn(message);
+        },
       });
     };
 

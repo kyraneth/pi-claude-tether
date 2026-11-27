@@ -64,9 +64,9 @@ the turn as before rather than guessing an expiry.
 
 ## Visibility
 
-- The `claude-rate-limit` status payload and every request-ledger row
-  carry the account NAME (never the config path) when multiple profiles
-  are declared. Single-profile payloads and ledgers are unchanged.
+- When multiple profiles are declared, the `claude-rate-limit` status
+  notice and request-ledger rows identify the account by name, never by
+  config path. The status row is quiet when the account is within limits.
 - The startup auth probe checks every declared profile under its own
   `CLAUDE_CONFIG_DIR`, and the login hint names the exact directory that
   needs `CLAUDE_CONFIG_DIR=<dir> claude auth login --claudeai`.

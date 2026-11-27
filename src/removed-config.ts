@@ -12,7 +12,6 @@ const ACTIVE_SUFFIXES = new Set([
   "STATE_DIR",
   "STRICT_VERSION",
   "SETTINGS",
-  "TIMEOUT_MS",
   "KEEPALIVE_MS",
   "HANDOFF_PROXY",
   "HANDOFF_WAIT_MS",
@@ -115,13 +114,24 @@ export function missingSessionProvider(
  * Re-read Pi's branch rather than keeping a second selection/latch: physical
  * fallback selection is not recorded by Pi's _recordModelSelection, while even
  * equal-model explicit setModel records model_change (without model_select).
- * No retired provider registration or session-state migration is needed.
+ * An already-resolved tether model is safe even before its selection is
+ * recorded (e.g. a --model override). Unrelated fallbacks still need the
+ * branch check. No retired provider registration or migration is needed.
  */
 export function guardRemovedSessionProvider(pi: ExtensionAPI): void {
-  const missing = (ctx: ExtensionContext) =>
-    missingSessionProvider(ctx.sessionManager.getBranch(), (provider, id) =>
-      ctx.modelRegistry.find(provider, id),
+  const missing = (ctx: ExtensionContext) => {
+    const { model, modelRegistry } = ctx;
+    if (
+      model?.provider === "pi-claude-tether" &&
+      modelRegistry.find(model.provider, model.id)
+    ) {
+      return undefined;
+    }
+    return missingSessionProvider(
+      ctx.sessionManager.getBranch(),
+      (provider, id) => modelRegistry.find(provider, id),
     );
+  };
   const report = (ctx: ExtensionContext): boolean => {
     const error = missing(ctx);
     if (!error) return false;

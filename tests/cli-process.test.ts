@@ -224,6 +224,52 @@ describe("CliProcess", () => {
     const text = { type: "text" as const, text: "private-companion-unchanged" };
     const original = imageHeader("png", 2000, 1000);
     const derivative = apiImage(imageHeader("jpeg", 1000, 500));
+    it("discloses resized image dimensions without exposing bytes", async () => {
+      const proc = fakeProc();
+      const onNotice = vi.fn();
+      const toolResultImageDerivative = vi.fn();
+      const cli = new CliProcess(proc, {
+        cliSessionId: "cli-1",
+        signature: "sig",
+        allowHandoff: true,
+        getStderr: () => "",
+        onNotice,
+        ledger: { observe: vi.fn(), toolResultImageDerivative } as any,
+      });
+      cli.writeUser("go");
+      cli.noteHandoffToolUse("t1");
+      const receipt = cli.deliverHandoffResult("t1", {
+        content: [text, original, text],
+      });
+      proc.stdout.write(
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "t1",
+                content: [text, derivative, text],
+              },
+            ],
+          },
+        }) + "\n",
+      );
+      expect(await receipt).toBe(true);
+      expect(onNotice).toHaveBeenCalledOnce();
+      expect(onNotice.mock.calls[0][0]).toContain("2000×1000 → 1000×500");
+      expect(toolResultImageDerivative).toHaveBeenCalledWith("t1", [
+        {
+          blockIndex: 1,
+          original: { mediaType: "image/png", width: 2000, height: 1000 },
+          echoed: { mediaType: "image/jpeg", width: 1000, height: 500 },
+        },
+      ]);
+      expect(
+        JSON.stringify(toolResultImageDerivative.mock.calls),
+      ).not.toContain(original.data);
+    });
     const errors = [
       { type: "text", text: "  private-error-a\r\n" },
       { type: "text", text: "private-error-b  " },

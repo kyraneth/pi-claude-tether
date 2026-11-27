@@ -1,54 +1,41 @@
-/**
- * Account rate-limit state, shaped for the host's status channel.
- *
- * The CLI emits a `rate_limit_event` per turn describing ONE window: the first
- * one whose warning threshold has been crossed, walking
- * `5h -> 7d -> 7d_oi -> overage`. So the reported window is the binding
- * constraint, not an arbitrary pick — and there is no way to see all four at
- * once from this stream. A front-end that wants "which limit will stop me, how
- * close am I, and when does it reset" has everything it needs; one that wants
- * a full dashboard does not, and should not pretend otherwise.
- *
- * Kept pure and separate from `index.ts` so the payload contract is testable
- * without a pi runtime.
- */
+/** Account rate-limit state from Claude Code's single-window event. */
 
-/** What the host receives under the `claude-rate-limit` status key. */
-export interface RateLimitPayload {
-  status: unknown;
-  resetsAt: unknown;
-  rateLimitType: unknown;
-  overageStatus: unknown;
-  isUsingOverage: boolean;
-  /** Fraction of the window consumed: 1.01 means 101%, i.e. over. */
-  utilization: number | null;
-  /** Which warning step tripped, when one has. */
-  surpassedThreshold: number | null;
-  /** Account name, present only when multiple profiles are declared. */
-  account?: string;
-  observedAt: number;
+// Claude Code's window names. "seven_day_oi" is accepted defensively.
+function windowAbbreviation(window: unknown): string | undefined {
+  switch (window) {
+    case "five_hour":
+      return "5h";
+    case "seven_day":
+      return "7d";
+    case "seven_day_overage_included":
+    case "seven_day_oi":
+      return "7d_oi";
+    case "overage":
+      return "overage";
+  }
 }
 
-function num(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-export function buildRateLimitPayload(
+/** Pi's status row is plain text. Programmatic consumers use rateLimitHeaders. */
+export function formatRateLimitStatus(
   info: Record<string, unknown>,
-  nowSeconds: number = Math.floor(Date.now() / 1000),
-): RateLimitPayload {
-  return {
-    status: info.status,
-    resetsAt: info.resetsAt,
-    rateLimitType: info.rateLimitType,
-    overageStatus: info.overageStatus,
-    isUsingOverage: info.isUsingOverage === true,
-    // Preserve these when supplied. Retained/live streams can omit them;
-    // null means unavailable, not a fabricated allowance percentage.
-    utilization: num(info.utilization),
-    surpassedThreshold: num(info.surpassedThreshold),
-    observedAt: nowSeconds,
-  };
+  account?: string,
+): string | undefined {
+  const state =
+    info.status === "rejected"
+      ? "limited"
+      : info.status === "allowed_warning"
+        ? "near limit"
+        : undefined;
+  if (state === undefined) return undefined;
+
+  const window = windowAbbreviation(info.rateLimitType);
+  const label = window === "7d_oi" ? "7d incl. overage" : window;
+  const status = `Claude${account ? ` ${account}` : ""} · ${label ? `${label} ` : ""}${state}`;
+  if (state !== "limited" || typeof info.resetsAt !== "number") return status;
+
+  const reset = new Date(info.resetsAt * 1000);
+  if (!Number.isFinite(reset.getTime())) return status;
+  return `${status} · resets ${reset.toISOString().slice(5, 16).replace("T", " ")} UTC`;
 }
 
 /**
@@ -112,52 +99,11 @@ export function rateLimitHeaders(
   // "overage"): clients do time math on the window triplets, not this.
   set("representative-claim", text(info.rateLimitType));
   set("overage-status", text(info.overageStatus));
-  // Claude Code's own window-name table (bridge 0.9.3 rate-limit.ts):
-  // five_hour → 5h, seven_day → 7d, seven_day_overage_included → 7d_oi.
-  // "seven_day_oi" is accepted defensively (never observed on the wire).
-  // The single reported window supplies its own utilization/reset pair;
-  // for the overage window those are the overage-* headers.
-  const rateLimitType = text(info.rateLimitType);
-  const abbreviation =
-    rateLimitType === "five_hour"
-      ? "5h"
-      : rateLimitType === "seven_day"
-        ? "7d"
-        : rateLimitType === "seven_day_overage_included" ||
-            rateLimitType === "seven_day_oi"
-          ? "7d_oi"
-          : rateLimitType === "overage"
-            ? "overage"
-            : undefined;
+  // The reported window supplies its own utilization/reset pair.
+  const abbreviation = windowAbbreviation(info.rateLimitType);
   if (abbreviation !== undefined) {
     set(`${abbreviation}-utilization`, num(info.utilization));
     set(`${abbreviation}-reset`, num(info.resetsAt));
   }
   return headers;
-}
-/**
- * Attach the answering account to a rate-limit status payload.
- *
- * Single-profile payloads are returned untouched (no account key at all);
- * only the name travels, never the config path.
- */
-export function withAccount(
-  payload: RateLimitPayload,
-  account?: string,
-): RateLimitPayload {
-  if (account === undefined) return payload;
-  return { ...payload, account };
-}
-
-/**
- * Identity of a payload ignoring `observedAt`, for change detection.
- *
- * The event repeats every turn with a fresh timestamp; pushing that verbatim
- * would rewrite the host's status constantly and make anything rendering it
- * flicker. Comparing everything EXCEPT the timestamp is what makes the push
- * "on change" rather than "on turn".
- */
-export function rateLimitIdentity(payload: RateLimitPayload): string {
-  const { observedAt: _observedAt, ...rest } = payload;
-  return JSON.stringify(rest);
 }

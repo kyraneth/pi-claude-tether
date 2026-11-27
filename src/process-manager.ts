@@ -33,6 +33,7 @@ import {
   strictCliVersion,
 } from "./context-policy.js";
 import { envFlag } from "./env-flag.js";
+import { RequestLedger } from "./request-ledger.js";
 import { thinkingSpawnArgs, type CliThinking } from "./thinking-config.js";
 
 /**
@@ -48,7 +49,7 @@ import { thinkingSpawnArgs, type CliThinking } from "./thinking-config.js";
  * Where a spawn's system prompt is staged. Scoped to the CLI session so
  * concurrent turns in one pi process cannot clobber each other.
  */
-/** One hour: the MCP tool-call timeout handed to the CLI when unset. */
+/** Default Claude Code MCP tool wall-clock budget. */
 export const DEFAULT_MCP_TOOL_TIMEOUT_MS = 3_600_000;
 
 /**
@@ -206,18 +207,18 @@ function cliOutput(
 const contextCliVersions = new Map<string, Promise<void>>();
 
 /**
- * Newer-than-tested CLI versions warned about once per process.
- * Reset only by tests (see resetCliVersionWarningsForTests).
+ * Newer-than-tested CLI versions logged once per process.
+ * Reset only by tests (see resetCliVersionLedgerForTests).
  */
-const warnedNewerCliVersions = new Set<string>();
+const loggedNewerCliVersions = new Set<string>();
 
-/** Forget warned versions. Test seam only: production warns once per process. */
-export function resetCliVersionWarningsForTests(): void {
-  warnedNewerCliVersions.clear();
+/** Forget logged versions. Test seam only. */
+export function resetCliVersionLedgerForTests(): void {
+  loggedNewerCliVersions.clear();
 }
 
 /**
- * Warn-once-and-continue above the tested range; the strict opt-in refuses
+ * Log and continue above the tested range; the strict opt-in refuses
  * instead. The floor still errors in assertContextCliVersion. Runs wherever
  * the version probe runs (pi-context spawns and the /claude-cli command).
  */
@@ -231,18 +232,13 @@ export function checkTestedCliVersion(
     throw new ContextPolicyError(
       `Claude Code ${version} is newer than the tested range ` +
         `${MIN_CONTEXT_CLI_VERSION}-${TESTED_CLI_MAX}. ` +
-        `Unset PI_CLAUDE_TETHER_STRICT_VERSION to run it with a one-time warning, ` +
+        `Unset PI_CLAUDE_TETHER_STRICT_VERSION to run it unqualified, ` +
         `or update the CLI to a tested version (see README).`,
     );
   }
-  if (!warnedNewerCliVersions.has(version)) {
-    warnedNewerCliVersions.add(version);
-    console.warn(
-      `[pi-claude-tether] Claude Code ${version} is newer than the tested range ` +
-        `${MIN_CONTEXT_CLI_VERSION}-${TESTED_CLI_MAX}; continuing with a one-time ` +
-        `warning (not yet qualified). Set PI_CLAUDE_TETHER_STRICT_VERSION=1 to ` +
-        `refuse newer CLIs instead.`,
-    );
+  if (!loggedNewerCliVersions.has(version)) {
+    loggedNewerCliVersions.add(version);
+    RequestLedger.cliVersionUnqualified(version, MIN_CONTEXT_CLI_VERSION, TESTED_CLI_MAX);
   }
 }
 
@@ -262,7 +258,7 @@ export async function verifyContextCli(
   const cached = contextCliVersions.get(key);
   if (cached) return cached;
   const probe = cliOutput(["--version"], env, signal).then((output) => {
-    // Older than the floor errors as before; newer than tested warns once
+    // Older than the floor errors as before; newer than tested logs once
     // (or refuses under the strict opt-in) and continues.
     assertContextCliVersion(output);
     checkTestedCliVersion(output);
@@ -294,6 +290,8 @@ export function spawnClaude(
     newSessionId?: string;
     /** The account profile this spawn must run under. Unset keeps prior behavior. */
     claudeConfigDir?: string;
+    maxOutputTokens?: number;
+    cacheRetention?: "none" | "short" | "long";
   },
 ): ChildProcess {
   if (envFlag("CLAUDE_CODE_SIMPLE") || envFlag("CLAUDE_CODE_SAFE_MODE")) {
@@ -390,11 +388,7 @@ export function spawnClaude(
     args.push("--mcp-config", options.mcpConfigPath);
   }
 
-  // Proxied custom tools block inside the CLI's MCP client until pi has run
-  // the tool (src/handoff-broker.ts). Sub-agents and long shell tools take
-  // minutes, so unless the host set its own limit, give the MCP client an
-  // hour before it gives up on a call. Config, not context: it never touches
-  // the prompt cache.
+  // This is CLI configuration, not prompt context.
   const env = cliEnvironment(options?.claudeConfigDir);
   {
     // Do not use --bare: it disables subscription OAuth/keychain reads.
@@ -409,8 +403,32 @@ export function spawnClaude(
       ENABLE_TOOL_SEARCH: "false",
     });
   }
+  switch (options?.cacheRetention) {
+    case "none":
+      env.DISABLE_PROMPT_CACHING = "1";
+      delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+      delete env.ENABLE_PROMPT_CACHING_1H;
+      delete env.FORCE_PROMPT_CACHING_5M;
+      break;
+    case "short":
+      env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
+      delete env.DISABLE_PROMPT_CACHING;
+      delete env.ENABLE_PROMPT_CACHING_1H;
+      break;
+    case "long":
+      env.CLAUDE_CODE_PROMPT_CACHE_TTL = "1h";
+      delete env.DISABLE_PROMPT_CACHING;
+      delete env.FORCE_PROMPT_CACHING_5M;
+      break;
+  }
+  if (options?.maxOutputTokens !== undefined)
+    env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(options.maxOutputTokens);
   if (!env.MCP_TOOL_TIMEOUT)
     env.MCP_TOOL_TIMEOUT = String(DEFAULT_MCP_TOOL_TIMEOUT_MS);
+  // Pi runs proxied tools and may be silent for over Claude's 30-minute stdio
+  // idle window. Keep the wall-clock limit, but don't time out on silence.
+  // https://code.claude.com/docs/en/env-vars#claude-code-mcp-tool-idle-timeout
+  if (options?.mcpConfigPath) env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT ||= "0";
 
   const proc = spawn("claude", args, {
     stdio: ["pipe", "pipe", "pipe"],

@@ -8,11 +8,9 @@
  * register and unregister tools at runtime — pi-mcp-adapter re-registers its
  * `mcp` gateway with a new description every time an MCP server is added,
  * enabled or disabled — so a snapshot taken at the first turn goes stale for
- * the rest of the session. The schema file keeps a stable per-process path,
- * so refreshing rewrites in place instead of accumulating files; every
- * rewrite bumps `version` so a parked CLI process spawned against the old
- * surface can be retired (its tool list is what the CLI advertised at
- * connect time).
+ * the rest of the session. Each distinct catalog has an immutable snapshot
+ * so overlapping launches cannot rewrite each other's inputs. Its digest
+ * identifies the catalog for warm reuse.
  *
  * Config files are per CLI session: each carries the session id so the
  * schema server can route proxied `tools/call` requests back to the right pi
@@ -24,14 +22,11 @@
  * address the broker directly.
  */
 
+import { createHash } from "node:crypto";
 import { chmodSync, writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  existingRuntimeDir,
-  runtimeFile,
-  RUNTIME_FILE_MODE,
-} from "./runtime-dir.js";
+import { runtimeFile, RUNTIME_FILE_MODE } from "./runtime-dir.js";
 
 /** A custom tool definition with MCP-compatible schema. */
 export interface McpToolDef {
@@ -43,35 +38,21 @@ export interface McpToolDef {
 /** Outcome of a write: where the config lives, and whether anything changed. */
 export interface McpConfigWrite {
   configPath: string;
-  /** False when the tool surface was byte-identical to the last write. */
+  /** False when this catalog was already staged. */
   changed: boolean;
 }
 
-/** The staged schema file and how many times it has been rewritten. */
+/** An immutable tool catalog staged in the private runtime directory. */
 export interface SchemaFileWrite {
   schemaPath: string;
   changed: boolean;
-  /** Increments on every rewrite; 1 after the first write. */
-  version: number;
+  digest: string;
+  toolNames: string[];
 }
 
-/** Serialized tool defs as of the last write, for change detection. */
-let lastSchemaJson: string | undefined;
-let schemaVersion = 0;
-/** The session-less config file's content never varies: written once. */
-let configWritten = false;
-/** Per-session config files this process wrote, for exit cleanup. */
+const schemaPaths = new Map<string, string>();
+const standaloneConfigPaths = new Map<string, string>();
 const sessionConfigPaths = new Map<string, string>();
-
-/** Where this process stages the tool schemas the CLI advertises. */
-function schemaFilePath(): string {
-  return runtimeFile("mcp-schemas.json");
-}
-
-/** Where this process stages a session-less `--mcp-config` file. */
-function configFilePath(): string {
-  return runtimeFile("mcp-config.json");
-}
 
 function sessionConfigFilePath(cliSessionId: string): string {
   // The session id reaches us from the CLI. Keep it out of the path so a
@@ -91,19 +72,28 @@ function serverPath(): string {
 }
 
 /**
- * Stage the tool schemas. Safe to call on every turn: the file is only
- * rewritten when the tool surface actually changed.
+ * Stage a new snapshot once per distinct catalog; never overwrite one.
  */
 export function writeSchemaFile(toolDefs: McpToolDef[]): SchemaFileWrite {
   const schemaJson = JSON.stringify(toolDefs);
-  const changed = schemaJson !== lastSchemaJson;
-  if (changed) {
-    writeFileSync(schemaFilePath(), schemaJson, { mode: RUNTIME_FILE_MODE });
-    chmodSync(schemaFilePath(), RUNTIME_FILE_MODE);
-    lastSchemaJson = schemaJson;
-    schemaVersion++;
+  const digest = createHash("sha256").update(schemaJson).digest("hex");
+  let schemaPath = schemaPaths.get(digest);
+  const changed = schemaPath === undefined;
+  if (!schemaPath) {
+    schemaPath = runtimeFile(`mcp-schemas-${digest}.json`);
+    writeFileSync(schemaPath, schemaJson, {
+      mode: RUNTIME_FILE_MODE,
+      flag: "wx",
+    });
+    chmodSync(schemaPath, RUNTIME_FILE_MODE);
+    schemaPaths.set(digest, schemaPath);
   }
-  return { schemaPath: schemaFilePath(), changed, version: schemaVersion };
+  return {
+    schemaPath,
+    changed,
+    digest,
+    toolNames: toolDefs.map((tool) => tool.name),
+  };
 }
 
 /**
@@ -114,10 +104,11 @@ export function writeSchemaFile(toolDefs: McpToolDef[]): SchemaFileWrite {
  * @returns The config file path, and whether this call rewrote the schemas
  */
 export function writeMcpConfig(toolDefs: McpToolDef[]): McpConfigWrite {
-  const configPath = configFilePath();
-  const { schemaPath, changed } = writeSchemaFile(toolDefs);
+  const { schemaPath, changed, digest } = writeSchemaFile(toolDefs);
+  let configPath = standaloneConfigPaths.get(digest);
 
-  if (!configWritten) {
+  if (!configPath) {
+    configPath = runtimeFile(`mcp-config-${digest}.json`);
     const config = {
       mcpServers: {
         "custom-tools": {
@@ -130,7 +121,7 @@ export function writeMcpConfig(toolDefs: McpToolDef[]): McpConfigWrite {
       mode: RUNTIME_FILE_MODE,
     });
     chmodSync(configPath, RUNTIME_FILE_MODE);
-    configWritten = true;
+    standaloneConfigPaths.set(digest, configPath);
   }
 
   return { configPath, changed };
@@ -188,12 +179,12 @@ export function removeSessionMcpConfig(cliSessionId: string): void {
  * system-prompt file.
  */
 export function cleanupMcpConfigFiles(): void {
-  const paths = [...sessionConfigPaths.values()];
-  sessionConfigPaths.clear();
-  const dir = existingRuntimeDir();
-  if (dir) {
-    paths.push(join(dir, "mcp-schemas.json"), join(dir, "mcp-config.json"));
-  }
+  const paths = [
+    ...sessionConfigPaths.values(),
+    ...standaloneConfigPaths.values(),
+    ...schemaPaths.values(),
+  ];
+  resetMcpConfigCache();
   for (const path of paths) {
     try {
       unlinkSync(path);
@@ -205,8 +196,7 @@ export function cleanupMcpConfigFiles(): void {
 
 /** Test seam: forget what this process has already written. */
 export function resetMcpConfigCache(): void {
-  lastSchemaJson = undefined;
-  schemaVersion = 0;
-  configWritten = false;
+  schemaPaths.clear();
+  standaloneConfigPaths.clear();
   sessionConfigPaths.clear();
 }

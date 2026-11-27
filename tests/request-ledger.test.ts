@@ -132,6 +132,64 @@ afterEach(async () => {
 });
 
 describe("request measurement at adapter stream ingress", () => {
+  it("records exact cold replay losses without retaining omitted or replayed bodies", async () => {
+    const messages = [
+      { role: "system", content: "leading declaration" },
+      { role: "user", content: "one" },
+      {
+        role: "assistant",
+        providerThinkingLevel: "high",
+        content: [
+          { type: "thinking", thinking: LEAK, thinkingSignature: LEAK },
+          {
+            type: "thinking",
+            thinking: "",
+            redacted: true,
+            thinkingSignature: LEAK,
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolName: "fixture",
+        toolCallId: "one",
+        content: [{ type: "text", text: LEAK }],
+      },
+      {
+        role: "system",
+        content: "",
+        sections: { rules: LEAK },
+        toolsRemoved: [{ name: "fixture" }],
+      },
+      { role: "user", content: "two" },
+      { role: "user", content: "three" },
+      {
+        role: "assistant",
+        providerThinkingLevel: "low",
+        stopReason: "aborted",
+        content: [],
+      },
+    ];
+    const stream = streamViaCli(model, { messages }, options("cold-import"));
+    await vi.advanceTimersByTimeAsync(0);
+    const child = (spawn as any).mock.results[0].value;
+    send(child, minimal);
+    await vi.advanceTimersByTimeAsync(0);
+    await stream.result();
+    const all = await rows();
+    expect(
+      all.find((row) => row.type === "process_spawn").reimportDegradation,
+    ).toEqual({
+      flattenedRoles: 3,
+      adjacentUserTurns: 1,
+      omittedSignedThinkingBlocks: 1,
+      omittedRedactedThinkingBlocks: 1,
+      collapsedMidConvoSystemMessages: 1,
+      collapsedMidConvoToolChanges: 1,
+      omittedHistoricalEffortTransitions: 1,
+    });
+    assertMetadataOnly(all);
+  });
   it("records body-free mismatch kind, representations, lengths and hashes on the retire row", async () => {
     const proc: any = new EventEmitter();
     proc.stdout = new PassThrough();
@@ -377,6 +435,15 @@ describe("request measurement at adapter stream ingress", () => {
     expect(all.find((row) => row.type === "process_spawn")).toMatchObject({
       systemPromptBytes: promptBytes,
       toolSchemaBytes: null,
+      reimportDegradation: {
+        flattenedRoles: 0,
+        adjacentUserTurns: 0,
+        omittedSignedThinkingBlocks: 0,
+        omittedRedactedThinkingBlocks: 0,
+        collapsedMidConvoSystemMessages: 0,
+        collapsedMidConvoToolChanges: 0,
+        omittedHistoricalEffortTransitions: 0,
+      },
     });
     expect(statSync(path).mode & 0o777).toBe(0o600);
     assertMetadataOnly(all);
@@ -399,7 +466,7 @@ describe("request measurement at adapter stream ingress", () => {
       sessionId: "handoff",
       mcpConfig: {
         schemaPath,
-        version: 1,
+        digest: "catalog-a",
         handoffSocket: join(dir, "unused.sock"),
       },
     };
@@ -654,7 +721,7 @@ describe("request measurement at adapter stream ingress", () => {
     ).toHaveLength(1);
   });
 
-  it("records an unrequested process exit and inactivity retirement", async () => {
+  it("records an unrequested process exit", async () => {
     const first = streamViaCli(
       model,
       { messages: [{ role: "user", content: "go" }] },
@@ -665,19 +732,10 @@ describe("request measurement at adapter stream ingress", () => {
     proc.emit("close", 1);
     await vi.advanceTimersByTimeAsync(0);
     await first.result();
-    const next = streamViaCli(
-      model,
-      { messages: [{ role: "user", content: "go" }] },
-      options("silent"),
-    );
-    await vi.advanceTimersByTimeAsync(0);
-    // Advance past the provider's configured inactivity period.
-    await vi.advanceTimersByTimeAsync(300_000);
-    await next.result();
     expect(
       (await rows())
         .filter((row) => row.type === "retire")
         .map((row) => row.reasons),
-    ).toEqual([["process_exit"], ["inactivity"]]);
+    ).toEqual([["process_exit"]]);
   });
 });

@@ -430,6 +430,47 @@ describe("multi-account failover inside the provider", () => {
     expect(done.message.usage.input).toBe(50 + 5);
   });
 
+  it.each([undefined, FUTURE_RESETSAT])(
+    "classifies a structured rejection before generic retry text (reset=%s)",
+    async (resetsAt) => {
+      vi.stubEnv("PI_CLAUDE_TETHER_FAILOVER", "0");
+      const onResponse = vi.fn();
+      const onRateLimit = vi.fn();
+      streamViaCli(model, { messages: [{ role: "user", content: "hello" }] }, {
+        onResponse,
+        onRateLimit,
+      } as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const first = childProcs()[0];
+      await initProc(first);
+      await writeLine(first, {
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          rateLimitType: "seven_day",
+          resetsAt,
+        },
+      });
+      await writeLine(first, resultError("429 rate_limit_error"));
+      await vi.advanceTimersByTimeAsync(10);
+      const failure = streamEvents().find((e) => e.type === "error").error;
+      const { isRetryableAssistantError } = await vi.importActual<
+        typeof import("@earendil-works/pi-ai")
+      >("@earendil-works/pi-ai");
+      expect(isRetryableAssistantError(failure)).toBe(false);
+      expect(failure.errorMessage).toContain("quota exceeded");
+      expect(failure.errorMessage).toContain("seven_day");
+      expect(failure.errorMessage).toContain(
+        resetsAt === undefined
+          ? "reset unknown"
+          : new Date(resetsAt * 1000).toISOString(),
+      );
+      expect(failure.errorMessage).toContain("429 rate_limit_error");
+      expect(onResponse).not.toHaveBeenCalled();
+      expect(onRateLimit).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("fails with the original error plus per-account reset times when all are exhausted", async () => {
     vi.stubEnv("PI_CLAUDE_TETHER_FAILOVER", "1");
     markAccountExhausted("b", FUTURE_RESETSAT);
@@ -843,7 +884,7 @@ describe("usage-credit guard", () => {
       sessionId: "pi-overage",
       prepareMcpConfig: async () => ({
         schemaPath: "schema",
-        version: 1,
+        digest: "catalog-a",
         handoffSocket: Promise.resolve("sock"),
       }),
     } as any);

@@ -32,6 +32,16 @@ For several Claude accounts, use `/claude-accounts` inside Pi to add, switch and
 
 In short live tests on Sonnet 5.5, 98.3% of a warm turn's input came from the cache on one machine and 99.1% on another. I haven't published a comparison with the direct API yet.
 
+## What Pi shows
+
+Pi keeps turn failures, rate limits and changes to an individual turn visible. For routine route facts, run `/claude-doctor` or read the metadata-only [request ledger](docs/REQUEST-LEDGER.md) (`$XDG_STATE_HOME/pi-claude-tether/retire.log`, or `~/.local/state/pi-claude-tether/retire.log`).
+
+- Claude's MCP bridge cannot enforce constrained sampling (grammars or strict JSON Schema). Pi still validates tool arguments before execution. `PI_CLAUDE_TETHER_STRICT=1` still refuses affected requests.
+- New tool catalogs are staged for the CLI. The tether checks the CLI's advertised tool names and connection, not upstream sampling constraints.
+- A CLI newer than the tested range runs unqualified and is logged. `PI_CLAUDE_TETHER_STRICT_VERSION=1` refuses it; `/claude-cli` shows version status.
+- Successful legacy account-store migration is logged. If you need to repair settings, the actionable warning still appears.
+- A cold import flattens some transcript structure. The ledger counts those changes at process start; a warm turn avoids that import.
+
 ## Why not something else
 
 | Option                                                                                 | Why I didn't use it                                                                                                                                                      |
@@ -48,7 +58,7 @@ In short live tests on Sonnet 5.5, 98.3% of a warm turn's input came from the ca
 - You expect to run into usage credits. A turn billed to credits fails, unless you set `PI_CLAUDE_TETHER_ALLOW_USAGE_CREDITS=1`.
 - You want several accounts without reading the rules. The tether supports them, but check Anthropic's terms first.
 - Your tools run for a very long time. The tether waits 30 minutes for a tool by default, then stops that Claude process, and the next turn imports the history again. A real 33-minute tool survived this and answered after reimport; past about 30 minutes the CLI itself also ends its waiting turn, so expect a reimport either way. See "Long tools" in [docs/DETAILS.md](docs/DETAILS.md).
-- You need Pi's `onProviderStreamEvent` hook. The Claude CLI doesn't expose the raw stream, so the tether can't call it. The other provider hooks work.
+- You need raw Anthropic HTTP events. Pi's `onProviderStreamEvent` receives CLI-provenanced frames, not raw SSE, HTTP status, or HTTP headers.
 - You run it in a restricted sandbox and don't want to open anything up. It needs a short writable folder for its sockets, plus the Claude profile and state folders. If one is missing, the error tells you which.
 
 ## More

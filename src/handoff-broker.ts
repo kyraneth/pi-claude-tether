@@ -178,8 +178,8 @@ export function defaultSocketPath(): string {
  * No intake deadline or request-size cap by design: the socket lives in
  * a 0700 runtime directory, so the only peer is our own MCP bridge, which
  * sends one request line as soon as it connects. A bridge that dies closes
- * the socket; a request that never completes is the CLI's MCP tool timeout to
- * end (DEFAULT_MCP_TOOL_TIMEOUT_MS), and pi's abort ends the turn.
+ * the socket. The provider can retire the parked process on handoff expiry
+ * or abort. Claude's MCP wall-clock timeout still applies.
  */
 
 interface IncomingCall {

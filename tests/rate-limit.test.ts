@@ -1,95 +1,33 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
-  buildRateLimitPayload,
-  rateLimitIdentity,
-  withAccount,
+  formatRateLimitStatus,
   allowUsageCredits,
   isOverageBilled,
   rateLimitHeaders,
 } from "../src/rate-limit";
 
-// Synthetic overage event for the UI contract.
-const OVER_CREDITS = {
-  status: "allowed_warning",
-  resetsAt: 1700001000,
-  rateLimitType: "overage",
-  utilization: 1.01,
-  isUsingOverage: false,
-  surpassedThreshold: 1,
-};
-
-describe("buildRateLimitPayload", () => {
-  it("forwards utilization and surpassedThreshold, which used to be dropped", () => {
-    const payload = buildRateLimitPayload(OVER_CREDITS, 1_700_000_000);
-    expect(payload.utilization).toBe(1.01);
-    expect(payload.surpassedThreshold).toBe(1);
-  });
-
-  it("keeps the fields the UI already relied on", () => {
-    const payload = buildRateLimitPayload(OVER_CREDITS, 1_700_000_000);
-    expect(payload).toMatchObject({
-      status: "allowed_warning",
-      resetsAt: 1700001000,
-      rateLimitType: "overage",
-      observedAt: 1_700_000_000,
-    });
-  });
-
-  it("normalises isUsingOverage to a real boolean", () => {
-    // The CLI sends a boolean, but a truthy non-boolean must not leak through
-    // as one — the UI branches on it to warn about paid usage.
-    expect(buildRateLimitPayload({ isUsingOverage: true }).isUsingOverage).toBe(
-      true,
-    );
+describe("formatRateLimitStatus", () => {
+  it("does not mistake the overage status for the plan status", () => {
     expect(
-      buildRateLimitPayload({ isUsingOverage: "yes" }).isUsingOverage,
-    ).toBe(false);
-    expect(buildRateLimitPayload({}).isUsingOverage).toBe(false);
+      formatRateLimitStatus({ status: "allowed", overageStatus: "rejected" }),
+    ).toBeUndefined();
   });
-
-  it("returns null rather than a bogus number for missing metrics", () => {
-    // surpassedThreshold is absent until a threshold is actually crossed, and
-    // `undefined` must not render as 0% — that reads as "plenty of room left".
-    const payload = buildRateLimitPayload({ rateLimitType: "five_hour" });
-    expect(payload.utilization).toBeNull();
-    expect(payload.surpassedThreshold).toBeNull();
+  it("labels a warning without calling it blocked", () => {
+    expect(
+      formatRateLimitStatus({
+        status: "allowed_warning",
+        rateLimitType: "seven_day",
+      }),
+    ).toBe("Claude · 7d near limit");
   });
-
-  it("rejects non-finite and non-numeric metrics", () => {
-    for (const bad of [NaN, Infinity, "1.01", null, {}]) {
-      expect(
-        buildRateLimitPayload({ utilization: bad }).utilization,
-      ).toBeNull();
-    }
-  });
-
-  it("carries a utilization of 0 through, which is meaningfully different from unknown", () => {
-    expect(buildRateLimitPayload({ utilization: 0 }).utilization).toBe(0);
-  });
-});
-
-describe("rateLimitIdentity", () => {
-  const at = (seconds: number) => buildRateLimitPayload(OVER_CREDITS, seconds);
-
-  it("ignores observedAt, so a repeated event is not a change", () => {
-    // The CLI re-sends this every turn with a fresh timestamp. Treating that
-    // as a change would rewrite the host's status constantly.
-    expect(rateLimitIdentity(at(1000))).toBe(rateLimitIdentity(at(2000)));
-  });
-
-  it("changes when utilization moves", () => {
-    const before = rateLimitIdentity(at(1000));
-    const after = rateLimitIdentity(
-      buildRateLimitPayload({ ...OVER_CREDITS, utilization: 1.4 }, 1000),
-    );
-    expect(after).not.toBe(before);
-  });
-
-  it("changes when the window itself changes", () => {
-    const fiveHour = rateLimitIdentity(
-      buildRateLimitPayload({ ...OVER_CREDITS, rateLimitType: "five_hour" }),
-    );
-    expect(fiveHour).not.toBe(rateLimitIdentity(at(1000)));
+  it("does not invent a window or reset when either is unusable", () => {
+    expect(
+      formatRateLimitStatus({
+        status: "rejected",
+        rateLimitType: {},
+        resetsAt: Infinity,
+      }),
+    ).toBe("Claude · limited");
   });
 });
 
@@ -125,7 +63,7 @@ describe("isOverageBilled", () => {
     expect(isOverageBilled({ isUsingOverage: true })).toBe(true);
     expect(isOverageBilled({ isUsingOverage: false })).toBe(false);
     // rateLimitType "overage" alone is the approaching window, not proof
-    // this turn was billed to credits (cf. the OVER_CREDITS fixture).
+    // this turn was billed to credits.
     expect(isOverageBilled({ rateLimitType: "overage" })).toBe(false);
     expect(isOverageBilled({ isUsingOverage: "yes" })).toBe(false);
     expect(isOverageBilled({})).toBe(false);
@@ -226,19 +164,5 @@ describe("rateLimitHeaders", () => {
       "anthropic-ratelimit-unified-status": "allowed",
       "anthropic-ratelimit-unified-representative-claim": "weekly_scoped",
     });
-  });
-});
-
-describe("withAccount", () => {
-  it("leaves single-profile payloads untouched", () => {
-    const payload = buildRateLimitPayload(OVER_CREDITS, 1000);
-    expect(withAccount(payload, undefined)).toBe(payload);
-    expect("account" in withAccount(payload, undefined)).toBe(false);
-  });
-
-  it("carries the account name, never the path", () => {
-    const payload = withAccount(buildRateLimitPayload(OVER_CREDITS, 1000), "b");
-    expect(payload.account).toBe("b");
-    expect(JSON.stringify(payload)).not.toContain("claude-config");
   });
 });

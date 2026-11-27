@@ -10,7 +10,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute() {
       pi.sendUserMessage("FIXTURE-STEER", { deliverAs: "steer" });
-      pi.sendUserMessage("FIXTURE-FOLLOWUP", { deliverAs: "followUp" });
+      if (!process.env.CLAUDE_STUB_UNCONFIRMED_STEER)
+        pi.sendUserMessage("FIXTURE-FOLLOWUP", { deliverAs: "followUp" });
       return { content: [{ type: "text", text: "FIXTURE-TOOL-RESULT" }], details: undefined };
     },
   });
