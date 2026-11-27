@@ -2249,7 +2249,13 @@ describe("persistent CLI process", () => {
       expect(parkedCliProcessCount()).toBe(0);
     });
 
-    it("keeps unsupported sampling constraints off screen and records each request", async () => {
+    it("keeps unsupported sampling constraints off screen and records each request", async ({ onTestFinished }) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      onTestFinished(() => {
+        warn.mockRestore();
+        error.mockRestore();
+      });
       const onNotice = vi.fn();
       vi.stubEnv("PI_CLAUDE_TETHER_STRICT", "true");
       const tools = [
@@ -2278,6 +2284,8 @@ describe("persistent CLI process", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(doneOf(1)?.reason).toBe("stop");
       expect(onNotice).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
 
       await flushRequestLedger();
       const { packageLedgerDir } = await import("../src/data-dir");

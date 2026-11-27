@@ -135,8 +135,8 @@ export function guardRemovedSessionProvider(pi: ExtensionAPI): void {
   const report = (ctx: ExtensionContext): boolean => {
     const error = missing(ctx);
     if (!error) return false;
-    console.error(`[pi-claude-tether] ${error}`);
-    ctx.ui.notify(error, "error");
+    if (ctx.hasUI) ctx.ui.notify(error, "error");
+    else console.error(`[pi-claude-tether] ${error}`);
     return true;
   };
   pi.on("session_start", (_event, ctx) => {

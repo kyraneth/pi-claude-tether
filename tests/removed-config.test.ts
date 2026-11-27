@@ -91,6 +91,7 @@ describe("removed provider resume gate", () => {
     } as any);
     const ctx = {
       model,
+      hasUI: true,
       modelRegistry: {
         find: (provider: string, id: string) => {
           if (virtualRegistered && provider === "my-router" && id === "smart")
@@ -107,10 +108,26 @@ describe("removed provider resume gate", () => {
       ui: { notify: vi.fn() },
       abort: vi.fn(),
     };
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
     await handlers.get("session_start")({}, ctx);
-    return { handlers, ctx, appendEntry };
+    return { handlers, ctx, appendEntry, stderr };
   }
+
+  it("uses exactly one output route for each missing-provider notice", async () => {
+    const { handlers, ctx, stderr } = await setup([
+      { type: "model_change", provider: "pi-claude-cli", modelId: "old" },
+    ]);
+    expect(ctx.ui.notify).toHaveBeenCalledOnce();
+    expect(stderr).not.toHaveBeenCalled();
+
+    ctx.hasUI = false;
+    ctx.ui.notify.mockClear();
+    expect(await handlers.get("input")({}, ctx)).toEqual({ action: "handled" });
+    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    expect(stderr).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("Provider missing:"),
+    );
+  });
 
   it.each(["claude-haiku-5-5", "unknown-old-model"])(
     "blocks a missing provider for %s, including bypass/summary/cache paths",

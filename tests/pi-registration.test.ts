@@ -39,6 +39,7 @@ import register from "../index";
 import { streamViaCli } from "../src/provider";
 import { retireAllCliProcesses } from "../src/cli-process";
 import { writeSchemaFile } from "../src/mcp-config";
+import { RequestLedger } from "../src/request-ledger";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -94,6 +95,39 @@ describe("pi ownership at registration", () => {
     expect(
       setStatus.mock.calls.some(([key]) => key === "claude-subagents"),
     ).toBe(false);
+  });
+
+  it("records new catalog staging once, without notifying Pi or writing to stderr", async () => {
+    const ledger = vi.spyOn(RequestLedger, "toolCatalogStaged").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const handlers = new Map<string, any>();
+      const pi = {
+        on: (event: string, fn: any) => handlers.set(event, fn),
+        registerProvider: vi.fn(),
+        registerCommand: vi.fn(),
+      };
+      register(pi as any);
+      const notify = vi.fn();
+      await handlers.get("session_start")({}, { hasUI: true, ui: { notify } });
+      const request = { messages: [], tools: [{ name: "read", description: "Read", parameters: { type: "object" } }] };
+      pi.registerProvider.mock.calls[0][1].streamSimple({}, request, {});
+      const prepare = vi.mocked(streamViaCli).mock.calls[0][2]!.prepareMcpConfig!;
+      vi.mocked(writeSchemaFile).mockReturnValueOnce({
+        schemaPath: "schema", digest: "catalog-a", toolNames: ["read"], changed: true,
+      });
+      await prepare(request);
+      await prepare(request);
+      expect(ledger).toHaveBeenCalledExactlyOnceWith(1);
+      expect(notify).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      ledger.mockRestore();
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it("publishes concise rate limits, deduplicates display text, and clears on recovery", async () => {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.3
+
+- Sign in to Claude from Pi with `/claude-login`. It uses this session’s account unless you name another account. Pi shows the sign-in link and reports your email and plan when Claude Code confirms them. Press Escape to cancel.
+- Show the warning about a removed provider once per event instead of printing it to both Pi and stderr.
+
 ## 0.13.2 — 2026-11-26
 
 - Keep routine Claude compatibility notices in the request log and `/claude-doctor`; turn warnings still appear in Pi.

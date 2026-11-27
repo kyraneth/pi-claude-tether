@@ -1,6 +1,6 @@
 {
   "name": "pi-claude-tether",
-  "version": "0.13.2",
+  "version": "0.13.3",
   "description": "Use your Claude subscription in Pi through the official Claude Code CLI",
   "main": "index.ts",
   "keywords": [

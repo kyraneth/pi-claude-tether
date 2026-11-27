@@ -7,7 +7,8 @@
 
 import { getBuiltinModels as getModels } from "@earendil-works/pi-ai/providers/all";
 import { registerApiDispatch } from "pi-tether-core/register";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { streamViaCli } from "./src/provider.js";
 import {
   validateCliPresence,
@@ -15,6 +16,7 @@ import {
   killAllProcesses,
 } from "./src/process-manager.js";
 import {
+  DEFAULT_ACCOUNT,
   parseAccountSet,
   accountConfigDir,
   isSingleDefaultAccountSet,
@@ -295,9 +297,11 @@ export default function (pi: ExtensionAPI) {
       uiContext?.ui?.setStatus?.(RATE_LIMIT_STATUS_KEY, undefined);
       lastRateLimitStatus = undefined;
     };
+    let loginAbort: AbortController | undefined;
     pi.on("model_select", retire);
     pi.on("session_shutdown", async (event: { type: string }) => {
       authProbe.abort();
+      loginAbort?.abort();
       await retire(event);
       // Orderly shutdown owns the ledger's durability: retire rows are queued
       // best-effort writes, and a process exit can otherwise lose exactly the
@@ -320,6 +324,65 @@ export default function (pi: ExtensionAPI) {
     pi.on("cache_warming_decision", (_event, ctx) => {
       if (ctx.model?.provider === PROVIDER_ID)
         return { action: "stop" as const };
+    });
+
+    const retireForAuth = () => retire({ type: "account_auth_or_remove" });
+    const runLogin = async (
+      login: Extract<ReturnType<typeof parseAccountArgs>, { action: "login" }>,
+      ctx: ExtensionCommandContext,
+    ) => {
+      if (!ctx.hasUI) throw new Error("Claude login requires an interactive Pi session");
+      if (loginAbort) throw new Error("Claude login is already running");
+      const controller = new AbortController();
+      loginAbort = controller;
+      const parentSignal = ctx.signal;
+      const signal = parentSignal
+        ? AbortSignal.any([controller.signal, parentSignal])
+        : controller.signal;
+      let unsubscribe: (() => void) | undefined;
+      try {
+        if (ctx.mode === "tui") {
+          unsubscribe = ctx.ui.onTerminalInput((data) => {
+            if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+              controller.abort();
+              return { consume: true };
+            }
+          });
+        }
+        if (signal.aborted) throw new Error("Account authentication cancelled");
+        await manageAccount(login, {
+          notify: (message, level) => ctx.ui.notify(message, level),
+          confirm: (title, message) => ctx.ui.confirm(title, message, { signal }),
+          input: (title, placeholder) => ctx.ui.input(title, placeholder, { signal }),
+        }, signal, retireForAuth);
+      } finally {
+        unsubscribe?.();
+        loginAbort = undefined;
+      }
+    };
+
+    pi.registerCommand("claude-login", {
+      description: "Sign in with Claude Code for this session's account, or /claude-login <name>",
+      getArgumentCompletions: (prefix) => {
+        const options = parseAccountSet().filter((name) => name.startsWith(prefix));
+        return options.length ? options.map((name) => ({ value: name, label: name })) : null;
+      },
+      handler: async (args, ctx) => {
+        flushStartupNotices(ctx);
+        const name = args.trim();
+        if (/\s/.test(name) || name.startsWith("--")) {
+          ctx.ui.notify("Usage: /claude-login [name]", "warning");
+          return;
+        }
+        try {
+          const account = name || sessionAccount(
+            ctx.sessionManager.getBranch(), launchAccount,
+          ).trim() || DEFAULT_ACCOUNT;
+          await runLogin({ action: "login", account }, ctx);
+        } catch (err) {
+          ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+        }
+      },
     });
 
     pi.registerCommand("claude-accounts", {
@@ -364,10 +427,10 @@ export default function (pi: ExtensionAPI) {
               await accountsReport(ctx.signal ?? undefined),
               "info",
             );
+          } else if (parsed.action === "login") {
+            await runLogin(parsed, ctx);
           } else {
-            await manageAccount(parsed, ctx.ui, ctx.signal ?? undefined, () =>
-              retire({ type: "account_auth_or_remove" }),
-            );
+            await manageAccount(parsed, ctx.ui, ctx.signal ?? undefined, retireForAuth);
           }
         } catch (err) {
           ctx.ui.notify(

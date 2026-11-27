@@ -39,8 +39,9 @@ export async function accountAuth(
     let lastRejection = -1;
     let cancelled = false;
     const abort = () => {
+      if (cancelled) return;
       cancelled = true;
-      child.kill();
+      child.kill("SIGKILL");
     };
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
@@ -54,7 +55,7 @@ export async function accountAuth(
         .input("Paste code (code#state) from the Claude sign-in page")
         .then((code) => {
           inputPending = false;
-          if (child.exitCode !== null || child.signalCode !== null) return;
+          if (cancelled || child.exitCode !== null || child.signalCode !== null) return;
           if (code === undefined) abort();
           else child.stdin.write(`${code}\n`);
         })

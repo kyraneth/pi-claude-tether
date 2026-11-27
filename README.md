@@ -19,16 +19,15 @@ You need Node 22 or newer and Claude Code 2.1.263 or newer. Opus 5.5 needs 2.1.2
 
 ```sh
 pi install npm:pi-claude-tether
-CLAUDE_CONFIG_DIR="$HOME/.local/share/pi-claude-tether/claude-config" claude auth login --claudeai
 ```
 
-The tether reads that folder by default, so this login stays separate from any Claude Code you use yourself. If it worked, Claude models appear under `pi-claude-tether` in `/model`. Version 0.12.0 uses the new provider identity without an alias; see the [migration checklist](CHANGELOG.md#0120-migration).
+Start Pi and run `/claude-login`. Open the sign-in link shown in Pi and paste the code from the Claude sign-in page when prompted. Press Escape to cancel. The command signs in the account selected for this session; use `/claude-login <name>` for another declared account. Pi shows the email and plan when Claude Code reports them. Claude Code manages the login in a separate profile, so it does not replace your regular Claude Code login. Select a Claude model under `pi-claude-tether` in `/model`. Version 0.12.0 uses the new provider identity without an alias; see the [migration checklist](CHANGELOG.md#0120-migration).
 
 ## How it works
 
 The tether runs the official Claude Code CLI and keeps one process alive per session and account, so follow-up turns and tool calls stay on the same process. Pi's system prompt replaces the Claude Code one, every tool runs in Pi, and Pi owns the history. Your login stays in the CLI, and the tether never reads it.
 
-For several Claude accounts, use `/claude-accounts` inside Pi to add, switch and turn on failover. It saves everything in `~/.pi/agent/pi-claude-tether.json`, so no shell setup is needed. [Where settings live](docs/DETAILS.md#where-settings-live) explains the optional environment variables.
+For several Claude accounts, use `/claude-accounts` inside Pi to add, switch and turn on failover. `/claude-accounts login <name>` and `/claude-accounts login --all` still work. It saves everything in `~/.pi/agent/pi-claude-tether.json`, so no shell setup is needed. [Where settings live](docs/DETAILS.md#where-settings-live) explains the optional environment variables.
 
 In short live tests on Sonnet 5.5, 98.3% of a warm turn's input came from the cache on one machine and 99.1% on another. I haven't published a comparison with the direct API yet.
 
