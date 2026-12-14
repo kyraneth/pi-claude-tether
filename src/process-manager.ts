@@ -204,7 +204,7 @@ function cliOutput(
 
 // Cache only successful probes. In-flight probes belong to their caller's signal:
 // sharing one would let another request's abort cancel this request (or strand it).
-const contextCliVersions = new Map<string, Promise<void>>();
+const contextCliVersions = new Map<string, Promise<string | undefined>>();
 
 /**
  * Newer-than-tested CLI versions logged once per process.
@@ -246,7 +246,7 @@ export function checkTestedCliVersion(
 export async function verifyContextCli(
   signal?: AbortSignal,
   claudeConfigDir?: string,
-): Promise<void> {
+): Promise<string | undefined> {
   signal?.throwIfAborted();
   const env = cliEnvironment(claudeConfigDir);
   const binary = resolveCli(env);
@@ -262,10 +262,12 @@ export async function verifyContextCli(
     // (or refuses under the strict opt-in) and continues.
     assertContextCliVersion(output);
     checkTestedCliVersion(output);
+    return parseCliVersion(output);
   });
-  await probe;
+  const version = await probe;
   signal?.throwIfAborted();
   contextCliVersions.set(key, probe);
+  return version;
 }
 
 function systemPromptFilePath(sessionKey?: string): string {
@@ -634,25 +636,29 @@ export async function validateCliAuth(
   return false;
 }
 
+interface CliAuthStatus {
+  loggedIn: boolean;
+  email?: string;
+  subscriptionType?: string | null;
+  configDirectory?: string;
+  authMethod?: string;
+  orgName?: string;
+  loginExpiresAt?: string | null;
+}
+
+/** Revoke login through the official CLI, without forwarding terminal input. */
+export async function cliAuthLogout(dir: string, signal?: AbortSignal): Promise<void> {
+  await cliOutput(["auth", "logout"], cliEnvironment(dir), signal);
+}
+
 /**
- * `claude auth status` for one profile directory, as the CLI reports it
- * (logged in, email, plan), or undefined when the CLI gives no JSON. The
- * CLI reads its own login; nothing here touches a credential.
+ * `claude auth status` for one profile directory, or undefined when the CLI
+ * gives no usable JSON. Only the CLI reads its login.
  */
 export async function cliAuthStatus(
   claudeConfigDir: string,
   signal?: AbortSignal,
-): Promise<
-  | {
-      loggedIn: boolean;
-      email?: string;
-      subscriptionType?: string | null;
-      configDirectory?: string;
-      authMethod?: string;
-      orgName?: string;
-    }
-  | undefined
-> {
+): Promise<CliAuthStatus | undefined> {
   let stdout: string | Buffer = "";
   try {
     stdout = await cliOutput(
@@ -677,8 +683,11 @@ export async function cliAuthStatus(
     const row = parsed as Record<string, unknown>;
     const text = (key: string) =>
       typeof row[key] === "string" ? (row[key] as string) : undefined;
+    if (row.loginExpiresAt != null && typeof row.loginExpiresAt !== "string")
+      return undefined;
     return {
       loggedIn: row.loggedIn as boolean,
+      loginExpiresAt: row.loginExpiresAt,
       email: text("email"),
       subscriptionType: text("subscriptionType"),
       configDirectory: text("configDirectory"),
@@ -688,6 +697,12 @@ export async function cliAuthStatus(
   } catch {
     return undefined;
   }
+}
+
+/** A timestamp alone is never proof of a rejection; only use it for readiness. */
+export function isCliLoginReady(status: CliAuthStatus | undefined): boolean {
+  return status?.loggedIn === true &&
+    (status.loginExpiresAt == null || Date.parse(status.loginExpiresAt) > Date.now());
 }
 
 function warnUnauth(configDir: string | undefined): void {

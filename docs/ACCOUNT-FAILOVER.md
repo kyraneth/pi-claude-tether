@@ -13,7 +13,7 @@ non-retryable, so the turn simply fails. With this gate on, the provider
 itself moves that one request to the next healthy account instead of failing
 the turn.
 
-## Eligibility: the observed production shape only
+## Subscription-limit eligibility: the observed production shape only
 
 A failover happens only when ALL of these hold for the current attempt:
 
@@ -70,6 +70,30 @@ the turn as before rather than guessing an expiry.
 - The startup auth probe checks every declared profile under its own
   `CLAUDE_CONFIG_DIR`, and the login hint names the exact directory that
   needs `CLAUDE_CONFIG_DIR=<dir> claude auth login --claudeai`.
+
+## Expired sign-in
+
+With failover enabled, a terminal CLI rejection that explicitly says the login
+reached its time limit and cannot be renewed can move the same turn to another
+declared account. Only a fresh user request with no assistant output, tool
+activity or observed spend qualifies. In particular, a continuation after a Pi
+tool never replays automatically. Other authentication errors do not qualify.
+
+The tether uses the same full-history reimport and tried-account guard as quota
+failover. For an expired sign-in it also checks each eligible alternate with
+Claude Code’s `auth status`: the CLI must report `loggedIn: true`, and if it
+reports `loginExpiresAt` (Claude Code 2.1.318+), the timestamp must be in the
+future. A missing timestamp on a logged-in profile is supported. A timestamp
+alone never triggers failover. The CLI owns its credentials; the tether neither
+reads nor changes them.
+
+When an alternate serves the turn, Pi shows which logins expired, the account
+answering and the `/claude-accounts login <name>` repair command once. A
+matching warm CLI stays on that account, including when receiving the result
+of a Pi tool it requested. The tether does not save a new default or mark the
+expired login as quota-exhausted. If failover is off, unsafe, or no alternate
+can serve the turn, the error still names the expired profiles and their sign-in
+commands.
 
 ## Cost and terms notes
 

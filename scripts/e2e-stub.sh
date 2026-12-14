@@ -18,8 +18,9 @@ trap 'rm -rf "$STUB_DIR" "$WORK_DIR"' EXIT
 # Fail closed: this smoke must never reach a real, logged-in Claude CLI. In Pi
 # context the adapter prepends a package-local CLI under $HOME ahead of PATH.
 # Run under a disposable HOME with the stub installed at that path too,
-# unset Claude config/auth overrides, and require the stub's own
-# invocation record after every run.
+# unset Claude config/auth and XDG overrides before resolving package dirs,
+# and require the stub's own invocation record after every run.
+unset CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
 TEST_HOME="$WORK_DIR/home"
 # Package-derived stub prefix: this tree's own data dir under the disposable
 # HOME (scripts/package-dirs.sh reads this tree's package.json name).
@@ -37,7 +38,6 @@ exec node "$STUB_CJS" "\$@"
 WRAP
 chmod +x "$STUB_DIR/claude"
 cp "$STUB_DIR/claude" "$PRIVATE_BIN/claude"
-unset CLAUDE_CONFIG_DIR ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
 
 # Owned-engine selection: resolve the npm-installed devDependency engine via
 # scripts/resolve-pi-cli.mjs (public module resolution plus that package's
@@ -205,15 +205,20 @@ assert.equal(events.filter(event => event.type === 'tool_execution_start').lengt
 const replies = events.filter(event => event.type === 'message_end' && event.message.role === 'assistant');
 assert.deepEqual(replies.map(reply => reply.message.stopReason), ['toolUse', 'error']);
 assert.match(replies.at(-1).message.errorMessage, /before confirming the queued steer/);
-assert.equal(replies.at(-1).message.usage.output, 4);
+const interrupted = replies.at(-1).message.usage;
+// The interrupted prior scope provided no counters; the observed terminal
+// count survives without assuming that earlier scope's output was zero.
+assert.equal(interrupted.output, null);
+assert.match(interrupted.transport.reason, /not reported or attributable/);
+assert.ok(interrupted.transport.reconciliation.results.some(r => r.mainTurn.output_tokens === 4));
 NODE
 ERROR_FRAME_TRACE="$WORK_DIR/error-provider-frames.jsonl"
 (cd "$WORK_DIR" && HOME="$TEST_HOME" XDG_STATE_HOME="$STEER_STATE" CLAUDE_STUB_FRAME_TRACE="$ERROR_FRAME_TRACE" \
   PATH="$STUB_DIR:$PATH" ${TIMEOUT[@]+"${TIMEOUT[@]}"} \
   "$PI_BIN" -ne -e "$EXT_DIR" -e "$EXT_DIR/tests/e2e/provider-observer-extension.ts" --mode json -p --model "pi-claude-tether/claude-haiku-4-5" \
-  "TERMINAL-USAGE-FIXTURE" </dev/null > "$WORK_DIR/terminal-usage-events.jsonl") || true
+  --session-dir "$WORK_DIR/terminal-session" "TERMINAL-USAGE-FIXTURE" </dev/null > "$WORK_DIR/terminal-usage-events.jsonl") || true
 require_stub
-node - "$WORK_DIR/terminal-usage-events.jsonl" "$ERROR_FRAME_TRACE" <<'NODE'
+node - "$WORK_DIR/terminal-usage-events.jsonl" "$ERROR_FRAME_TRACE" "$WORK_DIR/terminal-session" <<'NODE'
 const assert = require('node:assert/strict');
 const events = require('node:fs').readFileSync(process.argv[2], 'utf8').trim().split('\n').map(JSON.parse);
 const replies = events.filter(event => event.type === 'message_end' && event.message.role === 'assistant');
@@ -224,6 +229,22 @@ assert.equal(message.errorMessage, 'Terminal fixture diagnostic');
 assert.deepEqual(message.content, []);
 assert.deepEqual([message.usage.input,message.usage.output,message.usage.cacheRead,message.usage.cacheWrite], [41,7,12,3]);
 assert.ok(!message.usage.cost.totalFromProvider);
+assert.equal(message.usage.reasoning, null);
+assert.equal(message.usage.transport.versionVerified, false); // Stub reports an unqualified CLI version.
+assert.equal(message.usage.transport.contextTokens, null);
+assert.equal(message.usage.transport.totalTokens, 63);
+assert.match(message.usage.transport.reason, /newer than tested/);
+assert.ok(!JSON.stringify(message.usage.transport).includes(message.errorMessage));
+const fs = require('node:fs');
+const dir = process.argv[4];
+const [journal] = fs.readdirSync(dir).filter(name => name.endsWith('.jsonl'));
+const normalized = fs.readFileSync(`${dir}/${journal}`, 'utf8').trim().split('\n').map(JSON.parse)
+  .filter(row => row.customType === 'pi-tether-core:usage/v1');
+assert.equal(normalized.length, 1);
+assert.deepEqual([normalized[0].data.scope, normalized[0].data.versionVerified, normalized[0].data.input,
+  normalized[0].data.output, normalized[0].data.cacheRead, normalized[0].data.cacheWrite,
+  normalized[0].data.reasoning, normalized[0].data.contextTokens, normalized[0].data.totalTokens],
+  ['turn', false, 41, 7, 12, 3, null, null, 63]);
 const observed = require('node:fs').readFileSync(process.argv[3], 'utf8').trim().split('\n').map(JSON.parse);
 assert.deepEqual(observed.map(row => [row.type,row.data?.frameType,row.data?.result?.is_error]), [['provider_stream_event','result',true]]);
 NODE
@@ -236,6 +257,12 @@ node - "$WORK_DIR/opaque-thinking-events.jsonl" <<'NODE'
 const assert = require('node:assert/strict');
 const events = require('node:fs').readFileSync(process.argv[2], 'utf8').trim().split('\n').map(JSON.parse);
 const reply = events.find(event => event.type === 'message_end' && event.message.role === 'assistant');
+const { usage } = reply.message;
+assert.deepEqual([usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.reasoning], [1, 1, null, null, null]);
+assert.equal(usage.transport.versionVerified, false);
+assert.equal(usage.transport.contextTokens, 1);
+assert.equal(usage.transport.totalTokens, null);
+assert.match(usage.transport.reason, /some token counters were not reported/);
 assert.deepEqual(reply.message.content, [
   { type: "thinking", thinking: "reasoned", thinkingSignature: "sig-text" },
   { type: "thinking", thinking: "", thinkingSignature: "sig-only" },
@@ -243,4 +270,50 @@ assert.deepEqual(reply.message.content, [
   { type: "text", text: "OPAQUE-OK" },
 ]);
 NODE
+# A real Pi turn through the same stub, with two distinct account profiles.
+for case in ready off unready after-tool ready-tool; do
+  proof="$WORK_DIR/expired-$case"
+  mkdir -p "$proof/agent"
+  store="$proof/agent/$PCC_STATE_LEAF.json"
+  printf '{"accounts":[{"name":"b"},{"name":"a"}],"default":"b"}\n' > "$store"
+  cp "$store" "$proof/original-store.json"
+  enabled=1
+  if [[ "$case" == off ]]; then enabled=0; fi
+  status=0
+  (cd "$WORK_DIR" && HOME="$TEST_HOME" PI_CODING_AGENT_DIR="$proof/agent" XDG_STATE_HOME="$proof/state" \
+    CLAUDE_STUB_EXPIRED_AUTH="$case" CLAUDE_STUB_EXPIRED_TRACE="$proof/profiles" \
+    PI_CLAUDE_TETHER_ACCOUNT= PI_CLAUDE_TETHER_ACCOUNTS= PI_CLAUDE_TETHER_FAILOVER="$enabled" PATH="$STUB_DIR:$PATH" \
+    "$PI_BIN" -ne -e "$EXT_DIR" -e "$EXT_DIR/tests/e2e/steer-extension.ts" \
+    --mode json -p --model "pi-claude-tether/claude-haiku-4-5" "EXPIRED-AUTH-FIXTURE" \
+    </dev/null > "$proof/events" 2> "$proof/stderr") || status=$?
+  require_stub
+  cmp "$store" "$proof/original-store.json"
+  node - "$proof" "$case" "$status" <<'NODE'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const [root, scenario, status] = process.argv.slice(2);
+const read = file => fs.readFileSync(`${root}/${file}`, 'utf8');
+const events = read('events').trim().split('\n').map(JSON.parse);
+const replies = events.filter(e => e.type === 'message_end' && e.message.role === 'assistant').map(e => e.message);
+const switches = read('stderr').match(/this turn switched to a/g) ?? [];
+const usedTool = scenario === 'after-tool' || scenario === 'ready-tool';
+assert.equal(events.filter(e => e.type === 'tool_execution_end').length, usedTool ? 1 : 0);
+if (scenario === 'ready' || scenario === 'ready-tool') {
+  assert.equal(status, '0');
+  assert.equal(read('profiles'), 'b\na\n');
+  assert.deepEqual(replies.map(r => r.stopReason), usedTool ? ['toolUse', 'stop', 'stop'] : ['stop']);
+  assert.deepEqual(replies.filter(r => r.stopReason === 'stop').map(r => r.content),
+    (usedTool ? ['PORT-TOOL-OK', 'FOLLOWUP-OK'] : ['PORT-OK']).map(text => [{ type: 'text', text }]));
+  assert.equal(switches.length, 1);
+  assert.match(read('stderr'), /Claude login expired for account b.*\/claude-accounts login b/);
+} else {
+  assert.equal(read('profiles'), 'b\n');
+  assert.deepEqual(replies.map(r => r.stopReason), scenario === 'after-tool' ? ['toolUse', 'error'] : ['error']);
+  assert.match(replies.at(-1).errorMessage, /\/claude-accounts login b/);
+  assert.equal(switches.length, 0);
+}
+console.log(`expired auth: ${scenario} matched Pi replies, account spawns, tool count, notice and unchanged default`);
+NODE
+done
+
 echo "e2e OK"

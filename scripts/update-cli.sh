@@ -117,6 +117,10 @@ fi
 # Expected: failure naming authentication, never an unknown-flag error.
 echo "==> logged-out spawn-flags smoke (sandbox HOME, no credentials)"
 SMOKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/pcc-cli-smoke-XXXXXX")"
+SMOKE_TMP="$SMOKE_HOME/t"
+SMOKE_RUN="$SMOKE_HOME/r"
+mkdir -p "$SMOKE_TMP" "$SMOKE_RUN"
+chmod 700 "$SMOKE_TMP" "$SMOKE_RUN"
 SMOKE_PROMPT="$(mktemp "${TMPDIR:-/tmp}/pcc-cli-smoke-prompt-XXXXXX")"
 printf "" > "$SMOKE_PROMPT"
 SMOKE_ERR="$(mktemp "${TMPDIR:-/tmp}/pcc-cli-smoke-err-XXXXXX")"
@@ -125,7 +129,9 @@ set +e
 # A real NDJSON user turn, as the provider writes it: with an empty stdin
 # the CLI sees no turn and exits 0 having proven nothing about the flags.
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"ping"}}' \
-  | env -i PATH="/usr/bin:/bin" HOME="$SMOKE_HOME" DISABLE_AUTOUPDATER=1 \
+  | env -i PATH="/usr/bin:/bin" HOME="$SMOKE_HOME" \
+    TMPDIR="$SMOKE_TMP" XDG_RUNTIME_DIR="$SMOKE_RUN" \
+    DISABLE_AUTOUPDATER=1 \
   "$CANDIDATE" -p --input-format stream-json --output-format stream-json \
   --verbose --include-partial-messages --model claude-haiku-4-5 \
   --strict-mcp-config --system-prompt-file "$SMOKE_PROMPT" \
@@ -136,6 +142,31 @@ SMOKE_TEXT="$(cat "$SMOKE_OUT" "$SMOKE_ERR")"
 echo "    exit: $SMOKE_CODE"
 echo "    output (first 5 lines):"
 echo "$SMOKE_TEXT" | head -5 | sed 's/^/      /'
+SMOKE_SOCK="$(node -e '
+  const fs = require("node:fs");
+  for (const line of fs.readFileSync(process.argv[1], "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg && msg.type === "system" && msg.subtype === "init" && typeof msg.messaging_socket_path === "string") {
+        process.stdout.write(msg.messaging_socket_path);
+        break;
+      }
+    } catch {}
+  }
+' "$SMOKE_OUT" 2>/dev/null || true)"
+if [[ -n "$SMOKE_SOCK" ]]; then
+  echo "    socket: $SMOKE_SOCK"
+  CANON_SOCK="$(realpath -m "$SMOKE_SOCK")"
+  CANON_SMOKE_HOME="$(realpath -m "$SMOKE_HOME")"
+  case "$CANON_SOCK" in
+    "$CANON_SMOKE_HOME"/*) ;;
+    *)
+      echo "refusing: smoke socket escaped scratch ($SMOKE_SOCK not under $SMOKE_HOME)" >&2
+      exit 1
+      ;;
+  esac
+fi
 if [[ $SMOKE_CODE -eq 0 ]]; then
   echo "refusing: logged-out smoke unexpectedly succeeded" >&2
   exit 1

@@ -6,6 +6,7 @@ vi.mock("@earendil-works/pi-ai", () => ({
 }));
 
 import { createEventBridge } from "../src/event-bridge";
+import type { UsageCounts } from "../src/transport-usage";
 import { calculateCost } from "@earendil-works/pi-ai";
 
 // Helper: create a mock stream that captures pushed events
@@ -1774,6 +1775,46 @@ describe("createEventBridge", () => {
       });
       // Context is the cycle's prompt, not the episode's summed billing.
       expect(bridge.getOutput().usage.totalTokens).toBe(8 + 23 + 13);
+    });
+  });
+
+  describe("usage accumulation across cycles", () => {
+    it("leaves counters unknown when a later cycle does not report them", () => {
+      const bridge = createEventBridge(stream as any, model as any);
+      bridge.handleEvent({
+        type: "message_start",
+        message: { usage: { input_tokens: 10, output_tokens: 4 } },
+      });
+      bridge.handleEvent({
+        type: "message_start",
+        message: { usage: { input_tokens: 7 } },
+      });
+      // The second cycle's output is unknown: the combined output must not
+      // keep the first cycle's value as if the second cycle spent zero.
+      expect(bridge.getUsage()).toEqual({ input_tokens: 17 });
+    });
+
+    it("does not restore totals after two cycles report disjoint counters", () => {
+      const bridge = createEventBridge(stream as any, model as any);
+      for (const usage of [
+        { input_tokens: 10 }, { output_tokens: 4 }, { input_tokens: 7, output_tokens: 5 },
+      ]) bridge.handleEvent({ type: "message_start", message: { usage } });
+      expect(bridge.getUsage()).toEqual({});
+      expect(bridge.hasObservedSpend()).toBe(true);
+    });
+
+    it("voidUsage drops forbidden counters from the accumulated observation", () => {
+      const bridge = createEventBridge(stream as any, model as any);
+      bridge.handleEvent({
+        type: "message_start",
+        message: { usage: { input_tokens: 10, output_tokens: 4 } },
+      });
+      const forbidden: (keyof UsageCounts)[] = ["input_tokens"];
+      bridge.voidUsage(forbidden);
+      expect(bridge.getUsage()).toEqual({ output_tokens: 4 });
+      // Pi's numeric display still defaults; the transport record nulls.
+      expect(bridge.getOutput().usage.input).toBe(0);
+      expect(bridge.getOutput().usage.output).toBe(4);
     });
   });
 });

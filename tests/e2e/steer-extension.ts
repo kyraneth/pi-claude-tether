@@ -9,9 +9,13 @@ export default function (pi: ExtensionAPI) {
     description: "Deterministic local handoff proof",
     parameters: Type.Object({}),
     async execute() {
-      pi.sendUserMessage("FIXTURE-STEER", { deliverAs: "steer" });
-      if (!process.env.CLAUDE_STUB_UNCONFIRMED_STEER)
+      if (process.env.CLAUDE_STUB_EXPIRED_AUTH === "ready-tool") {
         pi.sendUserMessage("FIXTURE-FOLLOWUP", { deliverAs: "followUp" });
+      } else if (process.env.CLAUDE_STUB_EXPIRED_AUTH !== "after-tool") {
+        pi.sendUserMessage("FIXTURE-STEER", { deliverAs: "steer" });
+        if (!process.env.CLAUDE_STUB_UNCONFIRMED_STEER)
+          pi.sendUserMessage("FIXTURE-FOLLOWUP", { deliverAs: "followUp" });
+      }
       return { content: [{ type: "text", text: "FIXTURE-TOOL-RESULT" }], details: undefined };
     },
   });

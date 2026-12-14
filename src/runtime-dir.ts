@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createRuntimeDirectory } from "pi-tether-core/runtime";
 export { RUNTIME_FILE_MODE, HANDOFF_SOCKET_NAME } from "pi-tether-core/runtime";
 
@@ -19,6 +20,16 @@ export function runtimeDir(): string {
       { cause: error },
     );
   }
+}
+
+/**
+ * The runtime directory this process created, when something has since
+ * deleted it (for example during temporary directory cleanup). Every handoff
+ * through its socket then fails with "pi is not reachable".
+ */
+export function removedRuntimeDir(): string | undefined {
+  const dir = existingRuntimeDir();
+  return dir && !existsSync(dir) ? dir : undefined;
 }
 
 export function runtimeFile(name: string): string {

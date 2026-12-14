@@ -1,65 +1,121 @@
 # pi-claude-tether
 
-Use your Claude subscription in [Pi](https://github.com/earendil-works/pi), through the official Claude Code CLI.
+Use your Claude subscription in [Pi](https://pi.dev) through Anthropic’s official Claude Code CLI. You can switch to Claude without leaving your Pi conversation, giving up your tools or setting up an API key.
 
-Hi, I do most of my work in Pi and I have a Claude subscription. While Anthropic has not been magnanimous enough to let us use our subscription directly in third-party harnesses, it still allows its usage through [`claude -p`](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), in its installed coding agent CLI. Pi is my main harness and I don't want to be swapping coding agents, and most importantly I don't want to juggle identities and system prompts. The goal of this tether is to unlock the high limits a subscription allows while using your own Pi custom prompt as much as possible, staying lighter on the system prompt than the less-than-optimal vendor harnesses, and not having to go through the API. I wrote it with a coding agent.
+## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/flow-dark.svg">
-  <img alt="Pi sends the prompt, tools and history through the tether and the official Claude Code CLI to the model. A tool call comes back the same way to Pi, which runs the tool and saves the result. The result then goes back to the model." width="700" src="assets/flow-light.svg">
-</picture>
+The tether starts Claude Code with Pi’s system prompt and disables Claude Code’s built-in tools. Claude can request only the tools active in Pi. Pi checks the arguments, runs each tool, saves the result and sends it back.
 
-## Who it's for
+```mermaid
+flowchart LR
+  Pi["Pi"] -->|prompt| Tether["pi-claude-tether"]
+  Tether --> Client["Claude Code"]
+  Client <--> Service["Anthropic Claude"]
+  Client -->|tool request| Tether
+  Tether -->|run in Pi| Pi
+```
 
-This is for you if you've built your workflow around Pi and you have a Claude plan. Claude models appear in `/model`, and you can move between them and other providers within one session. Pi's skills, hooks and extensions keep working.
+Follow-ups can reuse Claude Code while the account, settings and history match. After a restart or when Pi summarizes a long conversation, the tether imports Pi’s history into a new session. Some message structure is lost and the prompt cache may not carry over. [History and tool details](https://github.com/kyraneth/pi-claude-tether/blob/main/docs/DETAILS.md)
 
-## Install
+## Requirements
 
-You need Node 22 or newer and Claude Code 2.1.263 or newer. Opus 5.5 needs 2.1.280. I tested this with Pi 1.5.0.
+- **Node.js:** 22.12 or later in the 22.x series, or 24+
+- **Pi:** Tested with 1.5.0
+- **Official client:** Claude Code on your `PATH` or in the tether’s private installation. Tested with 2.1.263–2.1.335. Older versions are refused; newer ones run by default.
+- **Account:** A Claude plan with Claude Code access
+
+## Install and sign in
 
 ```sh
 pi install npm:pi-claude-tether
 ```
 
-Start Pi and run `/claude-login`. Open the sign-in link shown in Pi and paste the code from the Claude sign-in page when prompted. Press Escape to cancel. The command signs in the account selected for this session; use `/claude-login <name>` for another declared account. Pi shows the email and plan when Claude Code reports them. Claude Code manages the login in a separate profile, so it does not replace your regular Claude Code login. Select a Claude model under `pi-claude-tether` in `/model`. Version 0.12.0 uses the new provider identity without an alias; see the [migration checklist](CHANGELOG.md#0120-migration).
+The tether uses a separate Claude Code profile. Your regular Claude Code login won’t sign it in.
 
-## How it works
+1. In Pi, run `/claude-login`.
+2. Run the displayed command in a second terminal on the **same machine**. Finish sign-in there. Never paste an authorization code into Pi.
+3. When Claude Code reports success, select **Yes** in Pi. Check the email and plan, then open `/model` and choose a model under **pi-claude-tether**.
 
-The tether runs the official Claude Code CLI and keeps one process alive per session and account, so follow-up turns and tool calls stay on the same process. Pi's system prompt replaces the Claude Code one, every tool runs in Pi, and Pi owns the history. Your login stays in the CLI, and the tether never reads it.
+## Commands, tools and settings
 
-For several Claude accounts, use `/claude-accounts` inside Pi to add, switch and turn on failover. `/claude-accounts login <name>` and `/claude-accounts login --all` still work. It saves everything in `~/.pi/agent/pi-claude-tether.json`, so no shell setup is needed. [Where settings live](docs/DETAILS.md#where-settings-live) explains the optional environment variables.
+Use `/claude-login` for one account. Add profiles if you need to switch accounts. The tether adds no model tools.
 
-In short live tests on Sonnet 5.5, 98.3% of a warm turn's input came from the cache on one machine and 99.1% on another. I haven't published a comparison with the direct API yet.
+| In Pi | When to use it |
+| --- | --- |
+| `/claude-login [name]` | Sign in to this session’s profile or a named one. |
+| `/claude-accounts` | Check the selected profile, login status, last reported usage and automatic switching. |
+| `/claude-accounts add <name>` | Create a profile and sign in. |
+| `/claude-accounts status [name]` | Inspect one profile or all profiles. |
+| `/claude-accounts login <name>` or `/claude-accounts login --all` | Sign in to one profile or go through those that still need sign-in. |
+| `/claude-accounts switch <name>` | Switch this session. Add `--default` to change the default for future sessions too. |
+| `/claude-accounts remove <name>` | Unregister a profile. Its login directory is kept by default. |
+| `/claude-accounts failover on` or `off` | Allow or stop automatic switching on eligible quota or expired-login errors. Off by default. |
+| `/claude-accounts doctor` | Check the executable and profile directories. |
+| `/claude-cli` | Compare the installed version, tested range and latest version on npm. |
+| `/claude-doctor` | See client limitations and the path to the request log. |
 
-## What Pi shows
+Set these optional environment variables before starting Pi.
 
-Pi keeps turn failures, rate limits and changes to an individual turn visible. For routine route facts, run `/claude-doctor` or read the metadata-only [request ledger](docs/REQUEST-LEDGER.md) (`$XDG_STATE_HOME/pi-claude-tether/retire.log`, or `~/.local/state/pi-claude-tether/retire.log`).
+| Variable | Effect |
+| --- | --- |
+| `PI_CLAUDE_TETHER_ACCOUNT` | Select a profile at startup. |
+| `PI_CLAUDE_TETHER_ACCOUNTS` | List profiles separated by commas. |
+| `PI_CLAUDE_TETHER_FAILOVER` | Override automatic switching for this process (`1`/`true`/`yes` on, `0`/`false`/`no` off). |
+| `PI_CLAUDE_TETHER_SETTINGS` | Pass a Claude Code settings file, for example to apply hooks. |
+| `PI_CLAUDE_TETHER_THINKING_DISPLAY=omitted` | Hide thinking summaries. |
+| `PI_CLAUDE_TETHER_ALLOW_USAGE_CREDITS=1` | Accept turns Claude Code reports as billed to overage credits. |
 
-- Claude's MCP bridge cannot enforce constrained sampling (grammars or strict JSON Schema). Pi still validates tool arguments before execution. `PI_CLAUDE_TETHER_STRICT=1` still refuses affected requests.
-- New tool catalogs are staged for the CLI. The tether checks the CLI's advertised tool names and connection, not upstream sampling constraints.
-- A CLI newer than the tested range runs unqualified and is logged. `PI_CLAUDE_TETHER_STRICT_VERSION=1` refuses it; `/claude-cli` shows version status.
-- Successful legacy account-store migration is logged. If you need to repair settings, the actionable warning still appears.
-- A cold import flattens some transcript structure. The ledger counts those changes at process start; a warm turn avoids that import.
+### Details
 
-## Why not something else
+| Advanced setting | Effect |
+| --- | --- |
+| `PI_CLAUDE_TETHER_STRICT_VERSION=1` | Reject Claude Code versions newer than the tested range. |
+| `PI_CLAUDE_TETHER_STRICT=1` | Stop if Claude Code can’t enforce a tool’s grammar or strict JSON format, or fit the requested thinking budget. |
+| `PI_CLAUDE_TETHER_KEEPALIVE_MS` | Set idle time in milliseconds. By default it follows prompt-cache expiry. Use `0`, `off`, `false` or `none` to close Claude Code between turns. |
+| `PI_CLAUDE_TETHER_HANDOFF_WAIT_MS` | Set the wait for a Pi tool in milliseconds (default one hour). A timeout stops Claude Code, not the tool. |
+| `PI_CLAUDE_TETHER_HANDOFF_PROXY=0` | Reload history after tools instead of returning results to the running client. |
+| `PI_CLAUDE_TETHER_STATE_DIR` | Move quota reset records from `~/.pi/agent/pi-claude-tether/`, not login profiles or history. |
 
-| Option                                                                                 | Why I didn't use it                                                                                                                                                      |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Pi with the direct API                                                                 | It works well, but you pay per token instead of using your plan.                                                                                                         |
-| Packages that reuse your Claude login and imitate Claude Code                          | I don't want my account depending on imitating a client. Those packages also have to keep up each time the client changes.                                               |
-| [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge), on the Agent SDK | It's a good official route and Pi runs the tools there too. I went with the CLI because this project started as a fork of pi-claude-cli.                                 |
-| [pi-claude-cli](https://github.com/rchern/pi-claude-cli)                               | This is where the project started. I forked it to add cache continuity across cancelled tools, retries and steering, several accounts, and a safe way to update the CLI. |
+## Models
 
-## When not to use it
+The picker combines Pi’s Anthropic list with Claude Code’s saved list. If both list a model, Pi’s entry takes precedence. The tether checks for new models after a run. A listing doesn’t guarantee access on your plan.
 
-- You restart Pi often in long sessions. When the process restarts, the tether imports the history as text and the cache can go cold.
-- You're short on memory. Each parked session keeps a Claude process in memory.
-- You expect to run into usage credits. A turn billed to credits fails, unless you set `PI_CLAUDE_TETHER_ALLOW_USAGE_CREDITS=1`.
-- You want several accounts without reading the rules. The tether supports them, but check Anthropic's terms first.
-- Your tools run for a very long time. The tether waits 30 minutes for a tool by default, then stops that Claude process, and the next turn imports the history again. A real 33-minute tool survived this and answered after reimport; past about 30 minutes the CLI itself also ends its waiting turn, so expect a reimport either way. See "Long tools" in [docs/DETAILS.md](docs/DETAILS.md).
-- You need raw Anthropic HTTP events. Pi's `onProviderStreamEvent` receives CLI-provenanced frames, not raw SSE, HTTP status, or HTTP headers.
-- You run it in a restricted sandbox and don't want to open anything up. It needs a short writable folder for its sockets, plus the Claude profile and state folders. If one is missing, the error tells you which.
+Opus 5.5 needs Claude Code 2.1.280 or newer. Fable 5.2 needs 2.1.321 or newer.
 
-## More
+## Usage and limits
 
-This started as a fork of [pi-claude-cli](https://github.com/rchern/pi-claude-cli) through [Agustín Sacco's fork](https://github.com/agustinsacco/pi-claude-cli), and I'm grateful to Rebecca Chernoff and Agustín for their work. It's an independent project, and Anthropic didn't make it. The technical details are in [docs/DETAILS.md](docs/DETAILS.md). Please report problems in the [issues](https://github.com/kyraneth/pi-claude-tether/issues). [MIT license](LICENSE).
+**The credit check is not a spending cap.** By default, the tether fails a turn if Claude Code reports overage billing. You may already have been charged, and tools may already have run.
+
+The footer shows rate-limit notices. `/claude-accounts` shows past usage, not a live balance. Pi records input, output and cache tokens when available. Missing or inconsistent counts can leave totals unknown. Dollar amounts use Pi’s list prices, not your bill.
+
+## Privacy and terms
+
+**Switching profiles can send your conversation history through another account**, including when switching is automatic.
+
+Claude Code manages logins under `~/.local/share/pi-claude-tether/` by default. The tether checks status through Claude Code without reading credential files. It uses private temporary prompt files and asks Claude Code not to save sessions.
+
+Pi saves account settings, including reported email and plan, in `~/.pi/agent/pi-claude-tether.json`. The default request metadata log is `~/.local/state/pi-claude-tether/retire.log`.
+
+This independent extension isn’t an Anthropic product. Check your plan’s terms, especially before using multiple accounts.
+
+## Troubleshooting
+
+- **No provider in Pi:** Make sure Pi can find `claude` on `PATH` or in the tether’s private installation, then restart Pi.
+- **Pending or expired login:** Run `/claude-login` or `/claude-login <name>` and finish in the second terminal.
+- **Claude Code didn’t confirm a tool result:** The tether stops without repeating the action. Check Pi’s history and whether the tool took effect before sending another message. If the error says the runtime directory is missing or inaccessible, restart Pi to recreate it. Don’t clean up active tether runtime directories while Pi is running.
+
+## Versions
+
+**0.13.4** moves sign-in to a second terminal and can switch profiles when a login expires. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
+
+Part of the Pi tether family:
+
+- [pi-tether-core](https://github.com/kyraneth/pi-tether-core) — shared library for building Pi tethers.
+- [pi-agy-tether](https://github.com/kyraneth/pi-agy-tether) — Google Antigravity through `agy`.
+- [pi-muse-tether](https://github.com/kyraneth/pi-muse-tether) — Meta Muse through Muse Code.
+- [pi-mistral-vibe-tether](https://github.com/kyraneth/pi-mistral-vibe-tether) — Mistral through Vibe.
+- [pi-refuseless](https://github.com/kyraneth/pi-refuseless) (`pi-refuseless-tether` on npm) — Refuseless models and credits with an API key.
+
+## License
+
+[MIT](https://github.com/kyraneth/pi-claude-tether/blob/main/LICENSE) · [Source and attribution](https://github.com/kyraneth/pi-claude-tether/blob/main/SOURCE.md)

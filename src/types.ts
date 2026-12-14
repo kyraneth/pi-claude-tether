@@ -45,6 +45,7 @@ export interface ClaudeResultMessage {
  */
 export interface ClaudeAssistantEnvelope {
   type: "assistant";
+  error?: string;
   parent_tool_use_id?: string | null;
   message: {
     id?: string;
@@ -85,6 +86,7 @@ export interface ClaudeRateLimitEvent {
 /** Tool results the CLI feeds back between cycles (top-level only). */
 export interface ClaudeUserEnvelope {
   type: "user";
+  isReplay?: boolean;
   parent_tool_use_id?: string | null;
   message: {
     role?: string;

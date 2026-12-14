@@ -37,7 +37,6 @@ import {
 } from "../src/account-command";
 import { packageLedgerDir } from "../src/data-dir";
 import { flushRequestLedger } from "../src/request-ledger";
-import { plainCliOutput } from "../src/account-login";
 let home: string;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "account-store-"));
@@ -131,13 +130,6 @@ describe("account declaration contracts", () => {
     expect(() => selectedAccountName()).toThrow(/needs.*login pending/);
     selectAccount("b");
     vi.stubEnv("PI_CLAUDE_TETHER_ACCOUNT", "");
-  });
-  it("strips ANSI and OSC-8 without removing the real URL text", () => {
-    expect(
-      plainCliOutput(
-        "\x1b[31mVisit \x1b]8;;https://example.com\x07https://example.com\x1b]8;;\x07\x1b[0m",
-      ),
-    ).toBe("Visit https://example.com");
   });
   it("parses exact subcommands and refuses unknown flags", () => {
     expect(parseAccountArgs("add probe --email a@b --sso --console")).toEqual({

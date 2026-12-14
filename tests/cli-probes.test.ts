@@ -207,7 +207,7 @@ describe("CLI probes without adapter deadlines", () => {
   it("a rejected version is not cached and retains the context-policy error", async () => {
     (spawnProbe as any).mockImplementationOnce(() => cliProbe("1.0.0"));
     await expect(verifyContextCli()).rejects.toThrow("2.1.263");
-    await expect(verifyContextCli()).resolves.toBeUndefined();
+    await expect(verifyContextCli()).resolves.toBe("2.1.283");
     expect(spawnProbe).toHaveBeenCalledTimes(2);
   });
   it("a newer-than-tested CLI logs once per process without a warning", async () => {

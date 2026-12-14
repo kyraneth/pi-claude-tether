@@ -20,6 +20,8 @@ import {
   failoverEnabled,
   accountConfigDir,
   isSingleDefaultAccountSet,
+  isAccountExhausted,
+  isAccountPending,
   markAccountExhausted,
   selectFailoverAccount,
   accountResetTimes,
@@ -27,6 +29,8 @@ import {
 
 import {
   spawnClaude,
+  cliAuthStatus,
+  isCliLoginReady,
   DEFAULT_MCP_TOOL_TIMEOUT_MS,
   verifyContextCli,
   captureStderr,
@@ -34,8 +38,26 @@ import {
   cleanupSystemPromptFile,
   sendInterrupt,
 } from "./process-manager.js";
-import { createEventBridge } from "./event-bridge.js";
-import type { ClaudeModelUsage, ClaudeUsage } from "./types.js";
+import {
+  addCacheWriteSplit,
+  createEventBridge,
+  NO_CACHE_WRITE_SPLIT,
+  type CacheWriteSplit,
+} from "./event-bridge.js";
+import type { ClaudeResultMessage } from "./types.js";
+import {
+  addUsage,
+  applyClaudeUsage,
+  count,
+  maxUsage,
+  modelSnapshot,
+  processDelta,
+  resultCost,
+  subtractReported,
+  usageCounts,
+  type UsageCounts,
+  ZERO_USAGE,
+} from "./transport-usage.js";
 import {
   resolveCliGeneration,
   usesAdaptiveThinking,
@@ -48,19 +70,19 @@ import {
   getCliLifecycleRevision,
   parkCliProcess,
   takeParkedCliProcess,
-  addUsage,
-  subUsage,
-  maxUsage,
   INTERRUPT_GRACE_MS,
-  ZERO_USAGE,
-  type Usage4,
   type EpisodeSink,
 } from "./cli-process.js";
 import type { HandoffResult } from "./handoff-broker.js";
 import { handoffSecretFile } from "./handoff-broker.js";
+import { removedRuntimeDir } from "./runtime-dir.js";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { RequestLedger, lastRetirementCause } from "./request-ledger.js";
+import {
+  RequestLedger,
+  lastRetirementCause,
+  type HandoffReceiptMismatch,
+} from "./request-ledger.js";
 import {
   allowUsageCredits,
   isOverageBilled,
@@ -177,12 +199,60 @@ const MISSING_CLI_WIRE_EVENTS = Object.freeze([
 ]);
 type EpisodeFrame = Parameters<EpisodeSink["onMessage"]>[0];
 
+// Match only the CLI's explicit non-renewable sign-in rejection (including
+// the CLI's known headless sign-in hint). Refresh races are not expiry.
+const EXPIRED_LOGIN =
+  "Failed to authenticate: this login reached its time limit and cannot be renewed";
+const HEADLESS_LOGIN_HINT = ". Run `claude auth login` to sign in again";
+const HEADLESS_SETUP_TOKEN_HINT =
+  ", or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs";
+
+function isExpiredLogin(message: unknown): boolean {
+  if (typeof message !== "string") return false;
+  const text = message.trim().replace(/\.$/, "");
+  return (
+    text === EXPIRED_LOGIN ||
+    text === EXPIRED_LOGIN + HEADLESS_LOGIN_HINT ||
+    text === EXPIRED_LOGIN + HEADLESS_LOGIN_HINT + HEADLESS_SETUP_TOKEN_HINT
+  );
+}
+
+function isExpiredLoginEnvelope(
+  msg: Extract<EpisodeFrame, { type: "assistant" }>,
+): boolean {
+  const content = msg.message?.content;
+  return (
+    !msg.parent_tool_use_id &&
+    msg.error === "authentication_failed" &&
+    content?.length === 1 &&
+    content[0]?.type === "text" &&
+    Object.values(usageCounts(msg.message?.usage)).every((value) => value === 0) &&
+    isExpiredLogin(content[0].text)
+  );
+}
+
 function isErrorResult(r: any): boolean {
   return (
     r.subtype !== "success" ||
     r.is_error === true ||
     typeof r.error === "string" ||
     (Array.isArray(r.errors) && r.errors.length > 0)
+  );
+}
+
+/** Only known bookkeeping can precede a provably zero-effect auth failure. */
+function isPreAuthBookkeeping(msg: EpisodeFrame): boolean {
+  return (
+    (msg.type === "system" && msg.subtype === "init") ||
+    msg.type === "rate_limit_event" ||
+    (msg.type === "assistant" && isExpiredLoginEnvelope(msg)) ||
+    (msg.type === "result" && isErrorResult(msg)) ||
+    (msg.type === "user" &&
+      msg.isReplay === true &&
+      !msg.parent_tool_use_id &&
+      !("tool_use_result" in msg) &&
+      Array.isArray(msg.message?.content) &&
+      msg.message.content.every((block) => block?.type === "text" || block?.type === "image"))
   );
 }
 
@@ -331,43 +401,6 @@ export function toHandoffResult(msg: any): HandoffResult {
   return msg?.isError ? { content, isError: true } : { content };
 }
 
-function usage4(u: ClaudeUsage | undefined): Usage4 {
-  return {
-    input_tokens: u?.input_tokens ?? 0,
-    output_tokens: u?.output_tokens ?? 0,
-    cache_read_input_tokens: u?.cache_read_input_tokens ?? 0,
-    cache_creation_input_tokens: u?.cache_creation_input_tokens ?? 0,
-  };
-}
-
-function sumModelUsage(
-  modelUsage: Record<string, ClaudeModelUsage> | undefined,
-): Usage4 | undefined {
-  if (!modelUsage) return undefined;
-  const entries = Object.values(modelUsage);
-  if (entries.length === 0) return undefined;
-  let total = ZERO_USAGE;
-  for (const e of entries) {
-    total = addUsage(total, {
-      input_tokens: e.inputTokens ?? 0,
-      output_tokens: e.outputTokens ?? 0,
-      cache_read_input_tokens: e.cacheReadInputTokens ?? 0,
-      cache_creation_input_tokens: e.cacheCreationInputTokens ?? 0,
-    });
-  }
-  return total;
-}
-
-function bridgeUsage4(output: any): Usage4 {
-  const u = output?.usage ?? {};
-  return {
-    input_tokens: u.input ?? 0,
-    output_tokens: u.output ?? 0,
-    cache_read_input_tokens: u.cacheRead ?? 0,
-    cache_creation_input_tokens: u.cacheWrite ?? 0,
-  };
-}
-
 /**
  * Stream a response from Claude CLI as an AssistantMessageEventStream.
  *
@@ -386,8 +419,12 @@ export function streamViaCli(
   options?: StreamViaCLiOptions,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
-  let replayUsage = ZERO_USAGE;
-  let replayContextTokens = 0;
+  let replayUsage: UsageCounts | undefined;
+  let replaySplit: CacheWriteSplit = NO_CACHE_WRITE_SPLIT;
+  let replayContextTokens: number | undefined;
+  const versions: (string | undefined)[] = [];
+  const terminalEvidence: Record<string, unknown>[] = [];
+  let uncertainReconciliation = false;
   const lifecycleRevision = getCliLifecycleRevision();
   let payloadPrepared = false;
   let budgetThinkingDisclosed = false;
@@ -407,23 +444,31 @@ export function streamViaCli(
   let generationContext = context;
   let declarationMessages = context.messages;
   context = normalizePiContext(context);
-  function applyReplayUsage(
-    target: ReturnType<typeof createEventBridge>,
-  ): void {
-    if (!Object.values(replayUsage).some((value) => value !== 0)) return;
-    const latestContext =
-      target.getOutput().usage.totalTokens || replayContextTokens;
-    target.applyResult({
-      usage: addUsage(bridgeUsage4(target.getOutput()), replayUsage),
-    } as any);
-    // Spend adds across attempts; context occupancy belongs to the latest one.
-    if (latestContext) target.getOutput().usage.totalTokens = latestContext;
+  function finalizeUsage(target: ReturnType<typeof createEventBridge>) {
+    const counts = addUsage(replayUsage, target.getUsage());
+    const contextTokens = target.getContextTokens() ?? replayContextTokens;
+    // Keep Pi's existing cost estimate in sync when failover joins spend from
+    // disjoint CLI processes. Do not mix the attempts' context occupancies.
+    if (replayUsage !== undefined) {
+      const targetFields = Object.keys(target.getUsage() ?? {}) as (keyof UsageCounts)[];
+      target.applyResult({ type: "result", subtype: "success", usage: counts });
+      target.voidUsage(targetFields.filter(key => !(key in counts)));
+      target.carryCacheWriteSplit(replaySplit);
+    }
+    const output = target.getOutput();
+    const basis = !Object.keys(counts).length ? "unavailable"
+      : terminalEvidence.length ? "claude_result_reconciled" : "claude_stream";
+    applyClaudeUsage(output, model, counts, contextTokens, versions, basis, {
+      versions: versions.map((version) => version ?? null),
+      results: terminalEvidence,
+      ...(replayUsage !== undefined ? { replayUsage } : {}),
+    }, uncertainReconciliation);
+    return output;
   }
+
   function failPiRequest(error: string, reason: "error" | "aborted" = "error") {
     const bridge = createEventBridge(stream, model);
-    applyReplayUsage(bridge);
-    const message = bridge.getOutput();
-    endStreamWithError(stream, message, error, reason);
+    endStreamWithError(stream, finalizeUsage(bridge), error, reason);
   }
   if (options?.signal?.aborted) {
     failPiRequest("Request aborted", "aborted");
@@ -455,17 +500,63 @@ export function streamViaCli(
   const singleDefault = isSingleDefaultAccountSet(accountSet);
   const accountLabel = (name: string): string | undefined =>
     singleDefault ? undefined : name;
-  // The last zero-output rejection, for the all-exhausted error.
-  let lastFailover: { error: string; from: string } | undefined;
+  const primaryAccount = attemptAccount;
+  const expiredLogins = new Map<string, string>();
+  let lastFailoverError: string | undefined;
+  let switchDisclosed = false;
 
-  /** One transport attempt; receipt recovery and account failover reimport Pi history. */
+  function discloseExpiredSwitch(): void {
+    if (!expiredLogins.size || switchDisclosed) return;
+    switchDisclosed = true;
+    const expired = [...expiredLogins.keys()];
+    const repair = expired.map((account) => `/claude-accounts login ${account}`).join("; ");
+    disclose(`Claude login expired for account${expired.length === 1 ? "" : "s"} ${expired.join(", ")}; this turn switched to ${attemptAccount}. Sign in again with ${repair}.`);
+  }
+
+  function withExpiredLogins(error: string): string {
+    if (switchDisclosed) return error;
+    return [...new Set([...expiredLogins.values(), error])].join(" ");
+  }
+
+  /**
+ * Plain, non-retryable terminal error when a tool has already executed in Pi
+ * and Claude Code did not confirm its receipt. Never leaks tool result bodies.
+ */
+function unconfirmedReceiptError(mismatch?: HandoffReceiptMismatch): string {
+  // Fixed text only: Pi's retry classifier reads the whole error message, so
+  // a path (or anything else variable) could make it schedule a retry after a
+  // tool already ran. The path goes to the notice surface instead.
+  if (removedRuntimeDir())
+    return (
+      "The Claude tether's runtime directory is missing or no longer accessible while Claude Code was using it " +
+      "(for example by a cleanup of the session's temporary directory), so tool results can no longer reach Claude Code. " +
+      "The executed tool may already have taken effect; this turn was stopped without automatic reimport. " +
+      "Restart Pi to continue, and do not delete pi-claude-* runtime directories."
+    );
+  const detail = mismatch
+    ? `Claude Code returned an unverified tool-result receipt (${mismatch.kinds.join(", ")}).`
+    : "Claude Code ended before confirming the tool-result receipt.";
+  return (
+    `${detail} The executed tool may already have taken effect; ` +
+    "this turn was stopped without automatic reimport so the tool is not run again. " +
+    "Review the tool result in Pi history and send your next message to continue."
+  );
+}
+
+/** Process loss after every handed-off result was confirmed; not retryable. */
+const HANDOFF_PROCESS_LOSS =
+  "Claude Code exited after confirming every handed-off tool result, before finishing the turn. " +
+  "The tools ran once and their results are in Pi history; send your next message to continue.";
+
+/** One transport attempt; zero-output account failover reimports Pi history. */
   async function runOnce(
     forceFullReplay: boolean,
-  ): Promise<"ok" | "receipt-replay" | "account-failover"> {
+  ): Promise<"ok" | "account-failover"> {
     let cli: CliProcess | undefined;
     let abortHandler: (() => void) | undefined;
-    let receiptReplay = false;
+    let receiptMismatchFailed = false;
     let accountFailover = false;
+    let sawTurnActivity = false;
     // Subscription-limit rejection reported by the CLI this attempt. Only a
     // zero-output failure may fail over; anything emitted keeps today's failure.
     let rejectedRateLimit:
@@ -652,12 +743,7 @@ export function streamViaCli(
       // longer costs a respawn and a full-history replay.
       // The account is part of the launch signature: a warm process is never
       // reused across profiles (failover retires and spawns instead).
-      // Only the untouched legacy shape inherits the environment: any
-      // declared set spawns under the selected account's own directory.
-      const spawnConfigDir = singleDefault
-        ? undefined
-        : accountConfigDir(attemptAccount);
-      const signature = requestSignature([
+      const signatureFor = (account: string) => requestSignature([
         model.id,
         context.systemPrompt ?? null,
         cwd,
@@ -669,8 +755,9 @@ export function streamViaCli(
         handoffSocketPath ?? null,
         allowHandoff,
         process.env.PI_CLAUDE_TETHER_SETTINGS ?? null,
-        attemptAccount,
+        account,
       ]);
+      const signature = signatureFor(attemptAccount);
 
       if (invalidated()) {
         failPiRequest(
@@ -696,11 +783,24 @@ export function streamViaCli(
         const checkpoint = parkedCli.piHistory;
         const historyMatches =
           !!checkpoint && matchesPrefix(messages, checkpoint, historyHash);
+        const affinity = parkedCli.loginFailover;
+        // Reuse a still-matching live transport, not a stored selection.
+        // An in-flight tool belongs to this CLI even if failover was turned
+        // off since the turn began; a new turn must respect the current gate.
+        const reuseAccount =
+          affinity?.primary === attemptAccount &&
+          (parkedCli.turnActive || failover) &&
+          accountSet.includes(affinity.account) &&
+          !isAccountPending(affinity.account) &&
+          (parkedCli.turnActive || !isAccountExhausted(affinity.account))
+            ? affinity.account
+            : attemptAccount;
+        const reuseSignature = reuseAccount === attemptAccount ? signature : signatureFor(reuseAccount);
         if (
           !forceFullReplay &&
           !stale &&
           historyMatches &&
-          parkedCli.signature === signature
+          parkedCli.signature === reuseSignature
         ) {
           // The checkpoint, not the last assistant, owns what this CLI has seen.
           // Pi appends an empty failure after cancelling a tool; slicing after
@@ -788,8 +888,15 @@ export function streamViaCli(
             turnActive: parkedCli.turnActive,
           });
           if (thinkingChangeFailed) spawnCause = ["thinkingChangeFailed"];
+          const lostFailedOverHandoff = affinity && parkedCli.turnActive && historyMatches &&
+            delta.some((message) => message?.role === "toolResult");
           await parkedCli.retire(spawnCause);
+          if (lostFailedOverHandoff) {
+            failPiRequest(unconfirmedReceiptError());
+            return "ok";
+          }
         } else {
+          attemptAccount = reuseAccount;
           cli = parkedCli;
         }
       }
@@ -817,7 +924,8 @@ export function streamViaCli(
               )
             : undefined);
 
-        await verifyContextCli(options?.signal, spawnConfigDir);
+        const spawnConfigDir = singleDefault ? undefined : accountConfigDir(attemptAccount);
+        const version = await verifyContextCli(options?.signal, spawnConfigDir);
         if (invalidated() || options?.signal?.aborted) {
           failPiRequest(
             "Request aborted or invalidated by CLI lifecycle",
@@ -842,6 +950,8 @@ export function streamViaCli(
         cli = new CliProcess(proc, {
           cliSessionId,
           signature,
+          version,
+          loginFailover: expiredLogins.size ? { primary: primaryAccount, account: attemptAccount } : undefined,
           allowHandoff,
           getStderr,
           thinking,
@@ -881,6 +991,7 @@ export function streamViaCli(
         return "ok";
       }
       const live = cli;
+      versions.push(live.version);
       if (mode !== "spawn") live.ledger?.beginEpisode(mode);
       const proc = live.proc;
 
@@ -908,8 +1019,12 @@ export function streamViaCli(
       // result's cumulative figures are reduced by this so the turn is billed
       // once across its episodes.
       const turnReportedBefore = live.turnReported;
-      // Result deltas seen by THIS episode (a sub-agent wait yields several).
-      let episodeResultTotals = ZERO_USAGE;
+      let processBaseline = live.lastProcessTotals;
+      // Results within one CLI user turn are overlapping observations. A
+      // confirmed steer starts a new turn; only then does the prior spend bank.
+      let currentMainResult: UsageCounts | undefined;
+      let bankedMainResults: UsageCounts | undefined;
+      let bestModelDelta: UsageCounts = {};
       const handoffUsers =
         mode === "handoff" ? delta.filter((m) => m?.role === "user") : [];
       let queuedUsers: any[] | undefined = handoffUsers.length
@@ -937,33 +1052,141 @@ export function streamViaCli(
         resolveFinished();
       }
 
-      function recoverReceiptMismatch(): boolean {
+      function failReceiptMismatch(): boolean {
         if (!live.handoffReceiptMismatch) return false;
-        // The old CLI is already strictly retired. Its transcript, queued users
-        // and any unverified body are not authoritative; only Pi's input is.
-        receiptReplay = true;
-
+        // The old CLI is already strictly retired after an unverified receipt
+        // for an executed tool. Stop this turn without automatic reimport so
+        // no replacement CLI can re-run the tool without a deliberate next turn.
+        receiptMismatchFailed = true;
+        // Recorded inside the episode, before finishEpisode clears its id.
+        const removed = removedRuntimeDir();
+        if (removed) {
+          live.ledger?.runtimeDirRemoved("receipt_mismatch");
+          disclose(
+            `pi-claude-tether: runtime directory ${removed} is missing or no longer accessible; restart Pi.`,
+          );
+        }
         finishEpisode();
         return true;
       }
 
       /**
-       * End the stream with an error, using a "done" event instead of "error".
-       *
-       * Why "done" not "error": AssistantMessageEventStream.extractResult()
-       * returns event.error (a string) for error events, but agent-loop.js
-       * then calls message.content.filter() on the result, crashing because
-       * a string has no .content property. By pushing "done" with a valid
-       * AssistantMessage (content:[]), pi gets a well-formed object.
+       * The receipt decision for any exit during a handoff: a mismatch, or a
+       * delivered result still unresolved, fails with the fixed receipt error.
        */
+      function endIfHandoffUnresolved(trigger: string): boolean {
+        if (failReceiptMismatch()) return true;
+        if (
+          aborted ||
+          !(handoffDeliveryPending || live.hasUnconfirmedHandoffResults) ||
+          live.unconfirmedHandoffIds.length === 0
+        )
+          return false;
+        endStreamWithError(
+          unconfirmedReceiptError(),
+          "handoff_unconfirmed",
+          false,
+          trigger,
+        );
+        return true;
+      }
+
+      /**
+       * One decision for any process exit in a handoff episode (Pi supplied
+       * tool results), whether or not the delivery gate is still open: a
+       * mismatch or an unresolved result fails as a missing receipt; a
+       * cancellation ends as aborted, never claiming confirmation; otherwise
+       * every result was confirmed and this is fixed-text process loss. No
+       * variable text reaches Pi's retry classifier after a tool ran.
+       */
+      function endHandoffExit(trigger: string): boolean {
+        if (endIfHandoffUnresolved(trigger)) return true;
+        if (mode !== "handoff") return false;
+        if (aborted || cancelled()) {
+          endStreamWithError("Request aborted", "abort");
+          return true;
+        }
+        endHandoffProcessLoss();
+        return true;
+      }
+
+      /**
+       * The CLI ended after every handed-off result was confirmed. Fixed text:
+       * stderr since spawn can hold unrelated words Pi's retry classifier
+       * reads as transient. Stderr goes to the notice surface instead.
+       */
+      function endHandoffProcessLoss(): void {
+        const stderr = live.getStderr().trim();
+        if (stderr) disclose(`pi-claude-tether: Claude CLI stderr before it exited: ${stderr}`);
+        endStreamWithError(HANDOFF_PROCESS_LOSS);
+      }
+
+      /** Held frames by kind and the tool_use ids they carried; no bodies. */
+      function heldFrameSummary() {
+        const heldFrames: Record<string, number> = {};
+        const heldToolUseIds: string[] = [];
+        for (const msg of [
+          ...observerQueue,
+          ...responseQueue,
+          ...receiptQueue,
+          ...steerQueue,
+        ] as any[]) {
+          const kind =
+            (msg?.parent_tool_use_id ? "nested:" : "") +
+            (msg?.type === "stream_event"
+              ? `stream_event:${msg.event?.type ?? "unknown"}`
+              : msg?.subtype
+                ? `${msg?.type}:${msg.subtype}`
+                : String(msg?.type ?? "unknown"));
+          heldFrames[kind] = (heldFrames[kind] ?? 0) + 1;
+          const block = msg?.event?.content_block;
+          if (
+            msg?.type === "stream_event" &&
+            msg.event?.type === "content_block_start" &&
+            block?.type === "tool_use"
+          )
+            heldToolUseIds.push(String(block.id ?? ""));
+        }
+        return { heldFrames, heldToolUseIds };
+      }
+
+      /**
+       * The turn ends with a delivered tool result the CLI never echoed.
+       * Record what was held and whether the runtime directory (socket,
+       * secret, MCP config) still exists, so the cause is named next time.
+       * The turn still fails: an uncertain tool effect is never replayed.
+       */
+      function recordUnconfirmedReceipt(trigger: string): void {
+        const unconfirmed = live.unconfirmedHandoffIds;
+        // Every receipt confirmed: the turn ended for another reason.
+        if (!unconfirmed.length) return;
+        live.ledger?.handoffUnconfirmed({
+          unconfirmedToolUseIds: unconfirmed,
+          ...heldFrameSummary(),
+          trigger,
+          processAlive: live.alive && !live.retired,
+          stderrBytes: Buffer.byteLength(live.getStderr() ?? "", "utf8"),
+          runtimeDirRemoved: !!removedRuntimeDir(),
+        });
+      }
+
       function endStreamWithError(
         errMsg: string,
         retireReason = "episode_error",
         preserveProcess = false,
+        unconfirmedTrigger?: string,
       ) {
-        if (streamEnded || receiptReplay || accountFailover) return;
-        if (recoverReceiptMismatch()) return;
+        if (streamEnded || receiptMismatchFailed || accountFailover) return;
+        if (failReceiptMismatch()) return;
         aborted ||= cancelled();
+        if (retireReason === "handoff_unconfirmed") {
+          recordUnconfirmedReceipt(unconfirmedTrigger ?? "unknown");
+          const removed = removedRuntimeDir();
+          if (removed)
+            disclose(
+              `pi-claude-tether: runtime directory ${removed} is missing or no longer accessible; restart Pi.`,
+            );
+        }
         streamEnded = true;
         accountUnpublished([
           ...observerQueue.splice(0),
@@ -971,12 +1194,11 @@ export function streamViaCli(
           ...receiptQueue.splice(0),
           ...steerQueue.splice(0),
         ]);
-        applyReplayUsage(bridge);
-        const output = bridge.getOutput();
+        const output = finalizeUsage(bridge);
         const failedAssistant = {
           ...output,
           stopReason: aborted ? ("aborted" as const) : ("error" as const),
-          errorMessage: errMsg,
+          errorMessage: withExpiredLogins(errMsg),
         };
         if (preserveProcess) {
           const acknowledged = !submittedTurn
@@ -1096,51 +1318,80 @@ export function streamViaCli(
           });
       }
 
-      /**
-       * Nothing to hand pi: no content blocks and no tokens spent. Both halves
-       * matter — a model that legitimately answers with silence still bills
-       * for the call, so usage alone separates "said nothing" from "never
-       * ran".
-       */
+      /** An incomplete subtotal is not evidence that the CLI never ran. */
       function episodeIsEmpty(): boolean {
-        const output = bridge.getOutput();
-        if (output.content.length > 0) return false;
-        const u = output.usage;
-        if (!u) return true;
-        return (
-          (u.input ?? 0) === 0 &&
-          (u.output ?? 0) === 0 &&
-          (u.cacheRead ?? 0) === 0 &&
-          (u.cacheWrite ?? 0) === 0
-        );
+        return bridge.getOutput().content.length === 0 && !bridge.hasObservedSpend();
       }
 
       const accountedResults = new WeakSet<object>();
       /** Account one terminal envelope once, without accepting its answer body. */
-      function applyResultUsage(r: any) {
+      function applyResultUsage(r: ClaudeResultMessage) {
         if (accountedResults.has(r)) return;
         accountedResults.add(r);
-        const processTotals = sumModelUsage(r.modelUsage);
-        let turnDelta: Usage4;
-        if (processTotals) {
-          turnDelta = subUsage(processTotals, live.lastProcessTotals);
-          live.lastProcessTotals = processTotals;
-        } else {
-          // `usage` is per turn already (main agent only).
-          turnDelta = usage4(r.usage);
+        const snapshot = modelSnapshot(r.modelUsage);
+        const modelDelta = processDelta(snapshot.complete, processBaseline);
+        const main = usageCounts(r.usage);
+        const streamUsage = bridge.getUsage();
+        const observed = streamUsage ?? {};
+        // A terminal explicitly reporting zero turns, with no usage on any
+        // source, contributes no new spend. Missing usage alone is not zero.
+        const noContribution = r.num_turns === 0 && streamUsage === undefined &&
+          !Object.keys(main).length && !Object.keys(snapshot.totals).length;
+        const unmatched = Object.keys(snapshot.totals).some((key) =>
+          !(key in modelDelta) || !(key in snapshot.complete));
+        const conflicts = Object.entries(main).some(([key, n]) =>
+          key in modelDelta && n > modelDelta[key as keyof UsageCounts]!);
+        uncertainReconciliation ||= unmatched || conflicts;
+        // A later CLI user turn must subtract a complete process baseline,
+        // never a fabricated zero or partial snapshot from this turn.
+        if (!noContribution) {
+          live.lastProcessTotals = snapshot.complete;
+          currentMainResult = maxUsage(currentMainResult ?? {}, main);
         }
-        episodeResultTotals = addUsage(episodeResultTotals, turnDelta);
-        const own = bridgeUsage4(bridge.getOutput());
-        const billed = maxUsage(
-          subUsage(episodeResultTotals, turnReportedBefore),
-          own,
+        bestModelDelta = maxUsage(bestModelDelta, modelDelta);
+        const whole = maxUsage(bestModelDelta, addUsage(bankedMainResults, currentMainResult));
+        const { remaining, negative } = subtractReported(whole, turnReportedBefore);
+        const negativeKeys = Object.keys(negative) as (keyof UsageCounts)[];
+        // A negative remainder is disagreement, not spend: the result's
+        // total moved backwards past what this turn already reported.
+        uncertainReconciliation ||= negativeKeys.length > 0;
+        // An incomplete tally cannot prove what was already reported for a
+        // counter the total still carries, so the remainder may rebill it.
+        uncertainReconciliation ||= Object.keys(whole).some(
+          (key) => !(key in turnReportedBefore),
         );
+        uncertainReconciliation ||= Object.entries(observed).some(([key, n]) =>
+          key in remaining && n > remaining[key as keyof UsageCounts]!);
+        const billed = maxUsage(observed, remaining);
+        // Keep the stream values as observations, not billed evidence for a voided counter.
+        for (const key of negativeKeys) delete billed[key];
+        terminalEvidence.push({
+          modelRows: snapshot.rows,
+          processTotals: snapshot.totals,
+          processBaseline,
+          modelDelta,
+          mainTurn: main,
+          cacheCreation1hTokens: count(r.usage?.cache_creation?.ephemeral_1h_input_tokens) ?? null,
+          cacheCreation5mTokens: count(r.usage?.cache_creation?.ephemeral_5m_input_tokens) ?? null,
+          episodeBeforeResult: observed,
+          alreadyReported: turnReportedBefore,
+          wholeTurnTotal: whole,
+          remainingForEpisode: remaining,
+          negativeRemainders: negative,
+          billedForEpisode: billed,
+          noContribution,
+          costUsd: resultCost(r.total_cost_usd) ?? null,
+        });
+        if (noContribution) return;
         bridge.applyResult({
           ...r,
           result: undefined,
           modelUsage: undefined,
-          usage: { ...billed, cache_creation: r.usage?.cache_creation },
+          usage: billed,
         });
+        // Drop the stream observation for counters the remainder forbids:
+        // the record must stay unknown, not keep the observed value.
+        if (negativeKeys.length > 0) bridge.voidUsage(negativeKeys);
       }
 
       /** Replay only observed billing snapshots through the same cycle owner. */
@@ -1198,6 +1449,9 @@ export function streamViaCli(
             malformedRetirementError = err.message;
             return;
           }
+          // A child error ends the episode before close, so it must make the
+          // same receipt decision close would.
+          if (endHandoffExit("child_error")) return;
           const stderr = live.getStderr();
           endStreamWithError(stderr || err.message);
         },
@@ -1207,11 +1461,15 @@ export function streamViaCli(
           if (finished || malformedHandoff || accountFailover) {
             return;
           }
-          if (recoverReceiptMismatch()) return;
+          if (failReceiptMismatch()) return;
           if ((responsePending && !responseReady) || observingFrames) {
             pendingClose = code;
             return;
           }
+          // A held receipt also holds the frames that would open the response
+          // gate, so diagnose it before the generic observation failure. Only
+          // for ids actually unresolved: a confirmed receipt is not missing.
+          if (endHandoffExit("close_while_pending")) return;
           if (!responseReady) {
             const stderr = live.getStderr();
             endStreamWithError(
@@ -1239,7 +1497,7 @@ export function streamViaCli(
             accountUnpublished([msg]);
             return;
           }
-          if (recoverReceiptMismatch()) return;
+          if (failReceiptMismatch()) return;
           if (
             handoffDeliveryPending &&
             msg.type !== "rate_limit_event" &&
@@ -1250,8 +1508,10 @@ export function streamViaCli(
             // the existing missing-receipt failure rather than waiting forever.
             if (msg.type === "result" && live.hasUnconfirmedHandoffResults)
               endStreamWithError(
-                "CLI ended before confirming the handed-off tool result",
+                unconfirmedReceiptError(),
                 "handoff_unconfirmed",
+                false,
+                "result_while_pending",
               );
             return;
           }
@@ -1262,11 +1522,14 @@ export function streamViaCli(
             if (msg.type === "rate_limit_event") {
               forwardRateLimit((msg as any).rate_limit_info);
             } else if (msg.type === "result") {
-              const totals = sumModelUsage((msg as any).modelUsage);
-              if (totals) live.lastProcessTotals = totals;
+              processBaseline = modelSnapshot((msg as ClaudeResultMessage).modelUsage).complete;
+              live.lastProcessTotals = processBaseline;
             }
             return;
           }
+          // Count even unpublished activity: Pi's bridge filters native tools
+          // and subagents, and observer gates can keep real frames unpublished.
+          if (!isPreAuthBookkeeping(msg)) sawTurnActivity = true;
           if (!inventoryVerified) {
             const frame = msg as any;
             if (frame.type === "system" && frame.subtype === "init") {
@@ -1512,7 +1775,10 @@ export function streamViaCli(
               sawHandoffTool = true;
             // Interruption suppresses bodies, never already observed billing.
             if (selfInterrupted) accountUnpublished([msg]);
-            else bridge.handleEvent(msg.event);
+            else {
+              if (msg.event.type === "content_block_start") discloseExpiredSwitch();
+              bridge.handleEvent(msg.event);
+            }
           }
 
           if (
@@ -1577,7 +1843,7 @@ export function streamViaCli(
               // to the CLI, so its transcript and cached prefix stay intact.
               live.turnReported = addUsage(
                 turnReportedBefore,
-                bridgeUsage4(bridge.getOutput()),
+                bridge.getUsage() ?? {},
               );
               releaseProcess("handoff");
               finishEpisode();
@@ -1649,44 +1915,60 @@ export function streamViaCli(
             const quotaError = rejectedRateLimit
               ? `Claude subscription quota exceeded (${rejectedRateLimit.rateLimitType ?? "unknown window"}; account ${attemptAccount}; ${resetsAt === undefined ? "reset unknown" : `resets ${new Date(resetsAt * 1000).toISOString()}`}${rejectedRateLimit.overageDisabledReason ? `; overage disabled: ${rejectedRateLimit.overageDisabledReason}` : ""}). CLI reported: ${errMsg}`
               : undefined;
+            const expiredLoginError =
+              isExpiredLogin(errMsg) &&
+              (!Array.isArray(r.errors) || r.errors.every(isExpiredLogin))
+                ? `Claude account ${attemptAccount}: ${EXPIRED_LOGIN}. Sign in again with /claude-accounts login ${attemptAccount}.`
+                : undefined;
+            const safeExpiredLogin =
+              expiredLoginError &&
+              !quotaError &&
+              !overageBilled &&
+              !sawTurnActivity &&
+              !cancelled() &&
+              delta.length > 0 &&
+              delta.every((message) => message?.role === "user") &&
+              !bridge.hasObservedSpend();
+            const safeQuotaRejection =
+              quotaError && resetsAt !== undefined && !expiredLoginError &&
+              (!expiredLogins.size || !sawTurnActivity);
             if (
-              quotaError &&
               failover &&
               multiAccount &&
-              resetsAt !== undefined &&
+              (safeQuotaRejection || safeExpiredLogin) &&
               mode !== "handoff" &&
               !sawHandoffTool &&
               !live.hasUnconfirmedHandoffResults &&
               bridge.getOutput().content.length === 0
             ) {
-              // Zero-output subscription-limit rejection (the observed
-              // production shape): this account is exhausted until the
-              // CLI-reported resetsAt. Retire the process; the driver
-              // re-runs the same request on the next non-exhausted
-              // account with a full history import, inside this same
-              // provider call. Anything emitted or handed off fails
-              // exactly as before (see below).
-              markAccountExhausted(attemptAccount, resetsAt);
-              lastFailover = { error: quotaError, from: attemptAccount };
+              // Both terminal rejections share the same retirement and replay
+              // path. Only quota has a reset time to persist.
+              if (quotaError && resetsAt !== undefined)
+                markAccountExhausted(attemptAccount, resetsAt);
+              if (expiredLoginError) expiredLogins.set(attemptAccount, expiredLoginError);
+              lastFailoverError = expiredLoginError ?? quotaError;
               // Drain every unpublished gate through the same cycle owner
               // with publication muted, and carry the spend forward so the
               // replayed attempt bills the turn once, not zero times.
               accountUnpublished([
+                ...observerQueue.splice(0),
                 ...responseQueue.splice(0),
                 ...receiptQueue.splice(0),
                 ...steerQueue.splice(0),
                 ...live.takeDetachedMessages(),
               ]);
-              replayUsage = addUsage(
-                replayUsage,
-                bridgeUsage4(bridge.getOutput()),
-              );
-              replayContextTokens =
-                bridge.getOutput().usage.totalTokens || replayContextTokens;
+              const replayObserved = bridge.getUsage();
+              if (replayObserved !== undefined) replayUsage = addUsage(replayUsage, replayObserved);
+              replaySplit = addCacheWriteSplit(replaySplit, bridge.cacheWriteSplit());
+              replayContextTokens = bridge.getContextTokens() ?? replayContextTokens;
 
               accountFailover = true;
-              void discardProcess("account_exhausted");
+              void discardProcess(expiredLoginError ? "account_login_expired" : "account_exhausted");
               finishEpisode();
+              return;
+            }
+            if (expiredLoginError) {
+              endStreamWithError(expiredLoginError, "account_login_expired");
               return;
             }
             if (quotaError) {
@@ -1696,10 +1978,7 @@ export function streamViaCli(
             if (
               !sawHandoffTool &&
               !live.hasUnconfirmedHandoffResults &&
-              bridge.getOutput().content.length === 0 &&
-              Object.values(bridgeUsage4(bridge.getOutput())).every(
-                (value) => value === 0,
-              ) &&
+              episodeIsEmpty() &&
               /^Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh\./i.test(
                 String(errMsg),
               )
@@ -1742,21 +2021,38 @@ export function streamViaCli(
             endStreamWithError("Request aborted", "abort", true);
             return;
           }
-          if (
-            ((!live.alive || live.retired) &&
-              (pendingClose === undefined || drainingForUser)) ||
-            live.hasUnconfirmedHandoffResults
-          ) {
+          if (live.hasUnconfirmedHandoffResults) {
             endStreamWithError(
-              "CLI ended before confirming the handed-off tool result",
+              unconfirmedReceiptError(),
               "handoff_unconfirmed",
+              false,
+              "result_unconfirmed",
             );
+            return;
+          }
+          if (
+            (!live.alive || live.retired) &&
+            (pendingClose === undefined || drainingForUser)
+          ) {
+            // Every receipt was confirmed: this is process loss, not a
+            // missing receipt. The queued steer is never written.
+            if (live.unconfirmedHandoffIds.length > 0)
+              endStreamWithError(
+                unconfirmedReceiptError(),
+                "handoff_unconfirmed",
+                false,
+                "process_ended",
+              );
+            else endHandoffProcessLoss();
             return;
           }
           if (drainingForUser) {
             drainingForUser = false;
             selfInterrupted = false;
             sawHandoffTool = false;
+            if (currentMainResult !== undefined)
+              bankedMainResults = addUsage(bankedMainResults, currentMainResult);
+            currentMainResult = undefined;
             live.writeSteer(queuedUsers!);
             queuedUsers = undefined;
             return;
@@ -1771,6 +2067,7 @@ export function streamViaCli(
               live.resumeTurn();
               return;
             }
+            discloseExpiredSwitch();
             bridge.applyResultText(finalText);
           }
 
@@ -1804,8 +2101,10 @@ export function streamViaCli(
           if (!delivered.every(Boolean)) {
             if (!finished)
               endStreamWithError(
-                "CLI turn ended before handoff result delivery",
+                unconfirmedReceiptError(live.handoffReceiptMismatch),
                 "handoff_unconfirmed",
+                false,
+                "receipt_not_delivered",
               );
             return;
           }
@@ -1827,9 +2126,9 @@ export function streamViaCli(
       await finishedPromise;
 
       if (accountFailover) return "account-failover";
-      if (receiptReplay) {
+      if (receiptMismatchFailed) {
         // Reuse retire's original completion promise, including its existing
-        // force-kill path: never overlap the invalid process and its replacement.
+        // force-kill path, so the retired process is gone before this turn ends.
         await live.retire();
         // Drain every unpublished gate and the retirement tail through the
         // existing cycle/result owner, with publication muted and bodies skipped.
@@ -1840,18 +2139,29 @@ export function streamViaCli(
           ...steerQueue.splice(0),
           ...live.takeDetachedMessages(),
         ]);
-        replayUsage = addUsage(replayUsage, bridgeUsage4(bridge.getOutput()));
-        replayContextTokens =
-          bridge.getOutput().usage.totalTokens || replayContextTokens;
-        return "receipt-replay";
+        aborted ||= cancelled();
+        const output = finalizeUsage(bridge);
+        streamEnded = true;
+        stream.push({
+          type: "error",
+          reason: aborted ? "aborted" : "error",
+          error: {
+            ...output,
+            stopReason: aborted ? ("aborted" as const) : ("error" as const),
+            errorMessage: aborted
+              ? "Request aborted"
+              : unconfirmedReceiptError(live.handoffReceiptMismatch),
+          },
+        } as any);
+        stream.end();
+        return "ok";
       }
 
       // Push done after the episode ends (async). Pushing synchronously
       // inside handleMessageStop prevents pi from executing tools.
       // Guard with streamEnded to avoid pushing done after an error was already pushed.
       if (!streamEnded) {
-        applyReplayUsage(bridge);
-        const output = bridge.getOutput();
+        const output = finalizeUsage(bridge);
 
         // If stopReason is toolUse but there are no pi-known tool calls in content,
         // it means only user MCP tools were called (filtered by event bridge).
@@ -1910,37 +2220,52 @@ export function streamViaCli(
       for (;;) {
         const outcome = await runOnce(forceFullReplay);
         if (outcome === "ok") break;
-        if (outcome === "account-failover") {
-          // Same request, next untried account, full history import —
-          // inside this same provider call, so pi sees a single turn. The
-          // in-memory tried set (not the persisted files) bounds the loop:
-          // each iteration tries a new account, so it ends after at most
-          // one attempt per declared account with the all-exhausted error.
-          attemptedAccounts.add(attemptAccount);
-          const next = selectFailoverAccount(
-            accountSet,
-            attemptAccount,
-            Math.floor(Date.now() / 1000),
-            attemptedAccounts,
-          );
-          if (next === undefined) {
-            const resets = accountResetTimes(accountSet)
-              .map(({ account, resetsAt }) =>
-                resetsAt === null
-                  ? `${account}: resets unknown`
-                  : `${account}: resets ${new Date(resetsAt * 1000).toISOString()}`,
-              )
-              .join("; ");
-            failPiRequest(
-              `${lastFailover?.error ?? "Claude CLI request failed"} ` +
-                `(all ${accountSet.length} Claude accounts exhausted; ${resets})`,
-            );
+        // account-failover: same request, next untried account, full history
+        // import — inside this same provider call, so pi sees a single turn.
+        // The in-memory tried set (not the persisted files) bounds the loop:
+        // each iteration tries a new account, so it ends after at most one
+        // attempt per declared account with the all-exhausted error.
+        attemptedAccounts.add(attemptAccount);
+        const pickNext = () => selectFailoverAccount(
+          accountSet,
+          attemptAccount,
+          Math.floor(Date.now() / 1000),
+          attemptedAccounts,
+        );
+        let next = pickNext();
+        if (expiredLogins.size) {
+          // Expiry is neither quota exhaustion nor a reason to guess another
+          // login is usable. Ask only eligible alternates via the official CLI.
+          while (!cancelled() && next !== undefined) {
+            const status = await cliAuthStatus(accountConfigDir(next), options?.signal);
+            if (isCliLoginReady(status)) break;
+            attemptedAccounts.add(next);
+            next = pickNext();
+          }
+          if (cancelled()) {
+            failPiRequest("Request aborted or invalidated by CLI lifecycle", "aborted");
             break;
           }
-          attemptAccount = next;
+          if (next === undefined) {
+            failPiRequest(withExpiredLogins(lastFailoverError ?? "Claude CLI request failed"));
+            break;
+          }
         }
-        // No retry budget: every strict receipt mismatch retires and reimports
-        // from the same authoritative Pi history; Pi's abort still ends work.
+        if (next === undefined) {
+          const resets = accountResetTimes(accountSet)
+            .map(({ account, resetsAt }) =>
+              resetsAt === null
+                ? `${account}: resets unknown`
+                : `${account}: resets ${new Date(resetsAt * 1000).toISOString()}`,
+            )
+            .join("; ");
+          failPiRequest(
+            `${lastFailoverError ?? "Claude CLI request failed"} ` +
+              `(all ${accountSet.length} Claude accounts exhausted; ${resets})`,
+          );
+          break;
+        }
+        attemptAccount = next;
         forceFullReplay = true;
       }
     } catch (err: any) {
@@ -1948,7 +2273,7 @@ export function streamViaCli(
         failPiRequest(
           options?.signal?.aborted
             ? "Request aborted"
-            : (err.message ?? "Unexpected error in streamViaCli"),
+            : withExpiredLogins(err.message ?? "Unexpected error in streamViaCli"),
           options?.signal?.aborted ? "aborted" : "error",
         );
         return;

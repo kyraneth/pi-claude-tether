@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   CliProcess,
@@ -7,11 +9,9 @@ import {
   takeParkedCliProcess,
   parkedCliProcessCount,
   resetCliProcessesForTests,
-  addUsage,
-  subUsage,
-  maxUsage,
   UNMATCHED_CALL_MESSAGE,
 } from "../src/cli-process";
+import { addUsage, subtractReported, maxUsage } from "../src/transport-usage";
 import type { CliThinking } from "../src/thinking-config";
 import {
   dispatchHandoffCall,
@@ -613,6 +613,186 @@ describe("CliProcess", () => {
     });
   });
 
+  describe("verified long-error middle omission", () => {
+    const fixture = JSON.parse(
+      readFileSync(
+        join(__dirname, "fixtures", "long-error-middle-omission.json"),
+        "utf8",
+      ),
+    ) as {
+      toolUseId: string;
+      rawError: string;
+      echo: string;
+      expectedEvidence: {
+        rule: string;
+        evidence: string;
+        modelVisibility: string;
+        originalChars: number;
+        omittedChars: number;
+        omittedSha256: string;
+      };
+    };
+
+    it("accepts verified claude-error-middle-v1 omission, logs metadata, and discloses on screen without leaking body", async () => {
+      const proc = fakeProc();
+      const onNotice = vi.fn();
+      const toolResultLoss = vi.fn();
+      const cli = new CliProcess(proc, {
+        cliSessionId: "cli-1",
+        signature: "sig",
+        allowHandoff: true,
+        getStderr: () => "",
+        onNotice,
+        ledger: { observe: vi.fn(), toolResultLoss, retire: vi.fn() } as any,
+      });
+      cli.writeUser("go");
+      cli.noteHandoffToolUse(fixture.toolUseId);
+      const receipt = cli.deliverHandoffResult(fixture.toolUseId, {
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+      });
+      proc.stdout.write(
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: fixture.toolUseId,
+                is_error: true,
+                content: fixture.echo,
+              },
+            ],
+          },
+        }) + "\n",
+      );
+      expect(await receipt).toBe(true);
+      expect(cli.retired).toBe(false);
+      expect(cli.handoffReceiptMismatch).toBeUndefined();
+      expect(toolResultLoss).toHaveBeenCalledWith(
+        fixture.toolUseId,
+        fixture.expectedEvidence,
+      );
+      expect(JSON.stringify(toolResultLoss.mock.calls)).not.toContain(
+        "EHEAD_6104",
+      );
+      expect(JSON.stringify(toolResultLoss.mock.calls)).not.toContain(
+        "EMID_4402",
+      );
+      expect(JSON.stringify(toolResultLoss.mock.calls)).not.toContain(
+        "ETAIL_9935",
+      );
+      expect(onNotice).toHaveBeenCalledOnce();
+      const notice = String(onNotice.mock.calls[0][0]);
+      expect(notice).toContain(String(fixture.expectedEvidence.omittedChars));
+      expect(notice).toContain(String(fixture.expectedEvidence.originalChars));
+      expect(notice).not.toContain("EHEAD_6104");
+      expect(notice).not.toContain("EMID_4402");
+      expect(notice).not.toContain("ETAIL_9935");
+    });
+
+    it.each([
+      {
+        kind: "mutated head char",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+        echoError: true,
+        echo: "X" + fixture.echo.slice(1),
+      },
+      {
+        kind: "mutated tail char",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+        echoError: true,
+        echo: fixture.echo.slice(0, -1) + "X",
+      },
+      {
+        kind: "wrong truncation count",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+        echoError: true,
+        echo: fixture.echo.replace(
+          `[${fixture.expectedEvidence.omittedChars} characters truncated]`,
+          `[${fixture.expectedEvidence.omittedChars + 1} characters truncated]`,
+        ),
+      },
+      {
+        kind: "non-error success truncation",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: false,
+        echoError: false,
+        echo: fixture.echo,
+      },
+      {
+        kind: "lost error status",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+        echoError: false,
+        echo: fixture.echo,
+      },
+      {
+        kind: "dropped image companion",
+        content: [
+          { type: "text", text: fixture.rawError },
+          imageHeader("png", 100, 100),
+        ],
+        isError: true,
+        echoError: true,
+        echo: fixture.echo,
+      },
+      {
+        kind: "generic denial",
+        content: [{ type: "text", text: fixture.rawError }],
+        isError: true,
+        echoError: true,
+        echo: "tool denied",
+      },
+    ])(
+      "rejects unverified long-error mutation: $kind",
+      async ({ content, isError, echoError, echo }) => {
+        const proc = fakeProc();
+        const onNotice = vi.fn();
+        const toolResultLoss = vi.fn();
+        const cli = new CliProcess(proc, {
+          cliSessionId: "cli-1",
+          signature: "sig",
+          allowHandoff: true,
+          getStderr: () => "",
+          onNotice,
+          ledger: { observe: vi.fn(), toolResultLoss, retire: vi.fn() } as any,
+        });
+        cli.writeUser("go");
+        cli.noteHandoffToolUse(fixture.toolUseId);
+        const receipt = cli.deliverHandoffResult(fixture.toolUseId, {
+          content: content as any,
+          isError,
+        });
+        proc.stdout.write(
+          JSON.stringify({
+            type: "user",
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: fixture.toolUseId,
+                  is_error: echoError,
+                  content: echo,
+                },
+              ],
+            },
+          }) + "\n",
+        );
+        expect(await receipt).toBe(false);
+        expect(cli.retired).toBe(true);
+        expect(cli.handoffReceiptMismatch).toBeDefined();
+        expect(toolResultLoss).not.toHaveBeenCalled();
+        expect(onNotice).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("confirms failed-bash receipt after CLI strips four leading spaces", async () => {
     const { cli, proc } = make();
     // Failed-bash receipt shape: 619 UTF-16 chars / 850 UTF-8 bytes / 13 LFs /
@@ -991,16 +1171,43 @@ describe("CliProcess", () => {
       cache_read_input_tokens: c,
       cache_creation_input_tokens: d,
     });
-    it("adds, subtracts with a zero floor, and takes component-wise max", () => {
+    it("adds complete spends and takes component-wise max", () => {
       expect(addUsage(u(1, 2, 3, 4), u(10, 20, 30, 40))).toEqual(
         u(11, 22, 33, 44),
-      );
-      expect(subUsage(u(1, 20, 3, 40), u(10, 2, 30, 4))).toEqual(
-        u(0, 18, 0, 36),
       );
       expect(maxUsage(u(1, 20, 3, 40), u(10, 2, 30, 4))).toEqual(
         u(10, 20, 30, 40),
       );
+    });
+    it("leaves a counter unknown when only one side reported it", () => {
+      // Combining independent spends must not zero-fill the missing side.
+      expect(
+        addUsage(u(1, 2, 3, 4), { input_tokens: 10, output_tokens: 20 }),
+      ).toEqual({ input_tokens: 11, output_tokens: 22 });
+      // Selecting across alternate totals keeps the genuine observation.
+      expect(
+        maxUsage(u(1, 2, 3, 4), { input_tokens: 10, output_tokens: 20 }),
+      ).toEqual(u(10, 20, 3, 4));
+    });
+    it("distinguishes no contribution from disjoint partial spends", () => {
+      expect(addUsage(undefined, u(10, 20, 30, 40))).toEqual(u(10, 20, 30, 40));
+      expect(addUsage(u(10, 20, 30, 40), undefined)).toEqual(u(10, 20, 30, 40));
+      const disjoint = addUsage({ input_tokens: 7 }, { output_tokens: 4 });
+      expect(disjoint).toEqual({});
+      expect(addUsage(disjoint, u(10, 20, 30, 40))).toEqual({});
+    });
+    it("returns negative remainders as unknown with the raw numbers kept", () => {
+      expect(subtractReported(u(1, 20, 3, 40), u(10, 2, 30, 4))).toEqual({
+        remaining: { output_tokens: 18, cache_creation_input_tokens: 36 },
+        negative: { input_tokens: -9, cache_read_input_tokens: -27 },
+      });
+      // An absent prior count cannot authorize attributing the entire total.
+      expect(subtractReported({ input_tokens: 7 }, {})).toEqual({
+        remaining: {}, negative: {},
+      });
+      expect(subtractReported({ input_tokens: 7 }, { input_tokens: 0 })).toEqual({
+        remaining: { input_tokens: 7 }, negative: {},
+      });
     });
   });
 });

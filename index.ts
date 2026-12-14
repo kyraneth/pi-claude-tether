@@ -7,8 +7,8 @@
 
 import { getBuiltinModels as getModels } from "@earendil-works/pi-ai/providers/all";
 import { registerApiDispatch } from "pi-tether-core/register";
+import { registerTetherUsage } from "pi-tether-core/usage";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey } from "@earendil-works/pi-tui";
 import { streamViaCli } from "./src/provider.js";
 import {
   validateCliPresence,
@@ -159,6 +159,7 @@ function flushStartupNotices(ctx: unknown): void {
 }
 
 export default function (pi: ExtensionAPI) {
+  registerTetherUsage(pi, PROVIDER_ID);
   pi.registerCommand("claude-doctor", {
     description: "Show Claude tether route facts and the request ledger path",
     handler: async (_args, ctx) => ctx.ui.notify(routeFactsReport(), "info"),
@@ -328,7 +329,7 @@ export default function (pi: ExtensionAPI) {
 
     const retireForAuth = () => retire({ type: "account_auth_or_remove" });
     const runLogin = async (
-      login: Extract<ReturnType<typeof parseAccountArgs>, { action: "login" }>,
+      login: Extract<ReturnType<typeof parseAccountArgs>, { action: "login" | "add" }>,
       ctx: ExtensionCommandContext,
     ) => {
       if (!ctx.hasUI) throw new Error("Claude login requires an interactive Pi session");
@@ -339,30 +340,19 @@ export default function (pi: ExtensionAPI) {
       const signal = parentSignal
         ? AbortSignal.any([controller.signal, parentSignal])
         : controller.signal;
-      let unsubscribe: (() => void) | undefined;
       try {
-        if (ctx.mode === "tui") {
-          unsubscribe = ctx.ui.onTerminalInput((data) => {
-            if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
-              controller.abort();
-              return { consume: true };
-            }
-          });
-        }
         if (signal.aborted) throw new Error("Account authentication cancelled");
         await manageAccount(login, {
           notify: (message, level) => ctx.ui.notify(message, level),
           confirm: (title, message) => ctx.ui.confirm(title, message, { signal }),
-          input: (title, placeholder) => ctx.ui.input(title, placeholder, { signal }),
         }, signal, retireForAuth);
       } finally {
-        unsubscribe?.();
         loginAbort = undefined;
       }
     };
 
     pi.registerCommand("claude-login", {
-      description: "Sign in with Claude Code for this session's account, or /claude-login <name>",
+      description: "Get the native Claude Code sign-in command for this session's account, or /claude-login <name>",
       getArgumentCompletions: (prefix) => {
         const options = parseAccountSet().filter((name) => name.startsWith(prefix));
         return options.length ? options.map((name) => ({ value: name, label: name })) : null;
@@ -427,7 +417,7 @@ export default function (pi: ExtensionAPI) {
               await accountsReport(ctx.signal ?? undefined),
               "info",
             );
-          } else if (parsed.action === "login") {
+          } else if (parsed.action === "login" || parsed.action === "add") {
             await runLogin(parsed, ctx);
           } else {
             await manageAccount(parsed, ctx.ui, ctx.signal ?? undefined, retireForAuth);

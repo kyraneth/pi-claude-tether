@@ -68,7 +68,12 @@ import { streamViaCli } from "../src/provider";
 import { resetCliProcessesForTests } from "../src/cli-process";
 import { flushRequestLedger, RequestLedger } from "../src/request-ledger";
 import { packageLeaf } from "../src/data-dir";
-import { accountConfigDir, markAccountExhausted } from "../src/accounts";
+import {
+  accountConfigDir,
+  accountsPath,
+  markAccountExhausted,
+  writeAccounts,
+} from "../src/accounts";
 
 const model = {
   id: "claude-haiku-4-5",
@@ -205,6 +210,295 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   rmSync(stateDir, { recursive: true, force: true });
+});
+
+describe("non-renewable login rejection", () => {
+  const expired =
+    "Failed to authenticate: this login reached its time limit and cannot be renewed";
+  const expiredHint = "/claude-accounts login b";
+
+  async function begin({
+    enabled = true,
+    status = { loggedIn: true } as unknown,
+    alternate = "eligible",
+    accounts = ["b", "a"],
+    extraMessages = [] as any[],
+    tools = [] as any[],
+  } = {}) {
+    writeAccounts({
+      accounts: accounts.map((name) => ({
+        name,
+        pending: name === "a" && alternate === "pending",
+      })),
+      default: accounts[0],
+      failover: enabled,
+    });
+    if (alternate === "quota-exhausted")
+      markAccountExhausted("a", FUTURE_RESETSAT);
+    vi.stubEnv("PI_CLAUDE_TETHER_ACCOUNTS", "");
+    const { cliProbe } = await import("./cli-probe-fixture");
+    const original = vi.mocked(spawnProbe).getMockImplementation()!;
+    const statusDirs: string[] = [];
+    vi.mocked(spawnProbe).mockImplementation((...args) => {
+      if (Array.isArray(args[1]) && args[1].join(" ") === "auth status") {
+        statusDirs.push((args[2] as any).env.CLAUDE_CONFIG_DIR);
+        return cliProbe(JSON.stringify(status));
+      }
+      return original(...args);
+    });
+    const onNotice = vi.fn();
+    streamViaCli(
+      model,
+      {
+        messages: [
+          { role: "user", content: "first user turn" },
+          ...extraMessages,
+        ],
+        tools,
+      },
+      { onNotice, onResponse: async () => {} },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    return { onNotice, statusDirs };
+  }
+
+  async function rejectLogin() {
+    expect(spawnEnv(0).CLAUDE_CONFIG_DIR).toBe(accountConfigDir("b"));
+    await writeLine(childProcs()[0], resultError(expired));
+  }
+
+  async function staysOnB(
+    opts?: Parameters<typeof begin>[0],
+    frames: unknown[] = [],
+  ) {
+    const { onNotice, statusDirs } = await begin(opts);
+    for (const frame of frames) await writeLine(childProcs()[0], frame);
+    await rejectLogin();
+    expect(childProcs()).toHaveLength(1);
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(
+      streamEvents().find((e) => e.type === "error").error.errorMessage,
+    ).toContain(expiredHint);
+    return statusDirs;
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("PI_CODING_AGENT_DIR", stateDir);
+  });
+
+  afterEach(async () => {
+    const { cliProbe } = await import("./cli-probe-fixture");
+    vi.mocked(spawnProbe).mockImplementation(() =>
+      cliProbe("2.1.283 (Claude Code)"),
+    );
+  });
+
+  it.each([undefined, null, "2030-01-01T00:00:00.000Z"])(
+    "reimports b's zero-effect attempt into ready a (loginExpiresAt=%s)",
+    async (loginExpiresAt) => {
+      const { onNotice, statusDirs } = await begin({
+        status: { loggedIn: true, loginExpiresAt },
+      });
+      const stored = readFileSync(accountsPath(), "utf8");
+      await rejectLogin();
+      expect(childProcs()).toHaveLength(2);
+      expect(statusDirs).toEqual([accountConfigDir("a")]);
+      expect(spawnEnv(1).CLAUDE_CONFIG_DIR).toBe(accountConfigDir("a"));
+      expect(
+        childProcs()[1].stdin.write.mock.calls.flat().join("\n"),
+      ).toContain("first user turn");
+      await textAnswer(childProcs()[1], "A-ANSWER");
+      expect(streamEvents().filter((e) => e.type === "error")).toHaveLength(0);
+      const done = streamEvents().filter((e) => e.type === "done");
+      expect(done).toHaveLength(1);
+      expect(done[0].message.content).toEqual([
+        { type: "text", text: "A-ANSWER" },
+      ]);
+      expect(onNotice).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("this turn switched to a"),
+      );
+      expect(onNotice.mock.calls[0][0]).toContain(expiredHint);
+      expect(readFileSync(accountsPath(), "utf8")).toBe(stored);
+      expect(existsSync(join(stateDir, "account-exhausted-b.json"))).toBe(
+        false,
+      );
+    },
+  );
+
+  it("keeps the login instruction without probing a when failover is off", async () => {
+    expect(await staysOnB({ enabled: false })).toEqual([]);
+  });
+
+  it.each([
+    { loggedIn: false },
+    { loggedIn: true, loginExpiresAt: "2000-01-01T00:00:00.000Z" },
+    { loggedIn: true, loginExpiresAt: "invalid" },
+    { loggedIn: true, loginExpiresAt: 123 },
+    "unparseable status",
+  ])("does not route to an unready a: %j", async (status) => {
+    expect(await staysOnB({ status })).toEqual([accountConfigDir("a")]);
+  });
+
+  it.each(["pending", "quota-exhausted"])(
+    "does not probe an ineligible (%s) alternate",
+    async (alternate) => {
+      expect(await staysOnB({ alternate })).toEqual([]);
+    },
+  );
+
+  it("tries each account at most once if both attempts reject the login", async () => {
+    const { onNotice, statusDirs } = await begin();
+    await writeLine(
+      childProcs()[0],
+      resultError(
+        expired +
+          ". Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs.",
+      ),
+    );
+    expect(spawnEnv(1).CLAUDE_CONFIG_DIR).toBe(accountConfigDir("a"));
+    await writeLine(childProcs()[1], resultError(expired));
+    expect(statusDirs).toEqual([accountConfigDir("a")]);
+    expect(childProcs()).toHaveLength(2);
+    expect(onNotice).not.toHaveBeenCalled();
+    const error = streamEvents().find((e) => e.type === "error").error
+      .errorMessage;
+    expect(error).toContain(expiredHint);
+    expect(error).toContain("/claude-accounts login a");
+  });
+
+  it.each(["expired", "quota"])(
+    "discloses only the answering profile when an intermediate attempt hits %s",
+    async (secondError) => {
+      const { onNotice, statusDirs } = await begin({
+        accounts: ["origin", "b", "a"],
+      });
+      await writeLine(childProcs()[0], resultError(expired));
+      if (secondError === "quota")
+        await writeLine(childProcs()[1], rejectedEvent(FUTURE_RESETSAT));
+      await writeLine(
+        childProcs()[1],
+        resultError(secondError === "quota" ? WEEKLY_LIMIT_TEXT : expired),
+      );
+      expect(onNotice).not.toHaveBeenCalled();
+      expect(statusDirs).toEqual([
+        accountConfigDir("b"),
+        accountConfigDir("a"),
+      ]);
+      await textAnswer(childProcs()[2], "A-ANSWER");
+      expect(onNotice).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("this turn switched to a"),
+      );
+      expect(onNotice.mock.calls[0][0]).toContain("/claude-accounts login origin");
+      expect(onNotice.mock.calls[0][0].includes(expiredHint)).toBe(
+        secondError === "expired",
+      );
+    },
+  );
+
+  it.each([
+    { type: "system", subtype: "hook_response" },
+    { type: "tool_progress", tool_use_id: "native", tool_name: "Bash" },
+    {
+      type: "user",
+      parent_tool_use_id: "native",
+      message: { role: "user", content: "nested request" },
+    },
+  ])("fails closed after unattributed CLI activity: $type", async (frame) => {
+    expect(await staysOnB({}, [frame])).toEqual([]);
+  });
+
+  it("does not route after the CLI has run a native tool invisible to Pi", async () => {
+    await begin();
+    await initProc(childProcs()[0]);
+    await writeLine(childProcs()[0], {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", id: "native", name: "Read", input: {} }],
+      },
+    });
+    await writeLine(childProcs()[0], {
+      type: "user",
+      parent_tool_use_id: "native",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "native",
+            content: "read happened",
+          },
+        ],
+      },
+    });
+    await rejectLogin();
+    expect(childProcs()).toHaveLength(1);
+    expect(
+      streamEvents().find((e) => e.type === "error").error.errorMessage,
+    ).toContain(expiredHint);
+  });
+
+  it("does not route after an executed Pi tool on a cold continuation", async () => {
+    expect(
+      await staysOnB({
+        extraMessages: [
+          {
+            role: "toolResult",
+            toolCallId: "already-executed",
+            toolName: "write",
+            content: [{ type: "text", text: "effect recorded" }],
+            isError: false,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("does not route after assistant content", async () => {
+    expect(
+      await staysOnB({}, [
+        { type: "system", subtype: "init" },
+        {
+          type: "stream_event",
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "text", text: "partial answer" },
+          },
+        },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("does not classify a merely similar auth error as timed-out login", async () => {
+    const { onNotice, statusDirs } = await begin();
+    await writeLine(
+      childProcs()[0],
+      resultError("Failed to authenticate: temporary failure"),
+    );
+    expect(childProcs()).toHaveLength(1);
+    expect(statusDirs).toEqual([]);
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(
+      streamEvents().find((e) => e.type === "error").error.errorMessage,
+    ).toBe("Failed to authenticate: temporary failure");
+  });
+
+  it("still refuses unsupported constrained sampling in strict mode", async () => {
+    vi.stubEnv("PI_CLAUDE_TETHER_STRICT", "1");
+    const { statusDirs, onNotice } = await begin({
+      tools: [
+        {
+          name: "strict_tool",
+          constrainedSampling: { type: "json_schema", strict: "require" },
+        },
+      ],
+    });
+    expect(childProcs()).toHaveLength(0);
+    expect(statusDirs).toEqual([]);
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(
+      streamEvents().find((e) => e.type === "error").error.errorMessage,
+    ).toContain("PI_CLAUDE_TETHER_STRICT=1");
+  });
 });
 
 describe("multi-account failover inside the provider", () => {

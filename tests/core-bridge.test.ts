@@ -74,9 +74,9 @@ describe("shared MCP bridge actual stdio → socket → Pi journal roundtrip", (
     expect(() => journal(s.bridge, a, image)).toThrow("settled");
     s.bridge.markHostAccepted(a);
     expect(s.bridge.verifyContent(a, image)).toBe(true);
-    expect(s.bridge.receipts()[0].states).toEqual(["requested", "surfaced_to_pi", "result_journaled", "response_sent", "host_accepted", "content_verified"]);
+    expect(s.bridge.receipts()[0].states).toEqual(["requested", "surfaced_to_pi", "result_journaled", "response_sent", "host_accepted", "evidence_recorded"]);
     const copy = s.bridge.receipts(); copy[0].states.length = 0;
-    expect(s.bridge.receipts()[0].states.at(-1)).toBe("content_verified");
+    expect(s.bridge.receipts()[0].states.at(-1)).toBe("evidence_recorded");
   });
   it("rejects seeded authentication, generation, schema, tool and arguments before surfacing", async () => {
     const s = await setup();

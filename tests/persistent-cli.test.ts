@@ -76,6 +76,7 @@ vi.mock("@earendil-works/pi-ai", async (importOriginal) => ({
 }));
 
 import spawn from "cross-spawn";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { streamViaCli } from "../src/provider";
 import {
   resetCliProcessesForTests,
@@ -745,10 +746,13 @@ describe("persistent CLI process", () => {
           spent ? diagnostic : `server error: ${diagnostic}`,
         );
         expect(failure.usage).toMatchObject({
-          input: spent ? 13 : 0,
-          output: spent ? 2 : 0,
-          cacheRead: 0,
-          cacheWrite: 0,
+          input: spent ? 13 : null,
+          output: spent ? 2 : null,
+          cacheRead: spent ? 0 : null,
+          cacheWrite: spent ? 0 : null,
+          reasoning: null,
+          transport: { totalTokens: spent ? 15 : null },
+
         });
         if (!spent) {
           await flushRequestLedger();
@@ -1245,15 +1249,20 @@ describe("persistent CLI process", () => {
             }),
           );
         proc.stdout.write(result());
+        if (kind !== "missing") proc.emit("close", 0, null);
         await vi.advanceTimersByTimeAsync(0);
         expect(
           written(proc).filter((w) => JSON.parse(w).type === "user"),
         ).toHaveLength(1);
-        expect(
-          MockStream.mock.instances[1]._events.some(
-            (e: any) => e.type === "error",
-          ),
-        ).toBe(kind === "missing");
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const errEvent = MockStream.mock.instances[1]._events.find(
+          (e: any) => e.type === "error",
+        );
+        expect(errEvent).toBeDefined();
+        expect(errEvent.error.stopReason).toBe("error");
+        expect(errEvent.error.errorMessage).toContain("may already have taken effect");
+        expect(errEvent.error.errorMessage).toContain("without automatic reimport");
+        expect(isRetryableAssistantError(errEvent.error)).toBe(false);
         expect(parkedCliProcessCount()).toBe(0);
       },
     );
@@ -1262,10 +1271,10 @@ describe("persistent CLI process", () => {
       "wrong-body",
       "wrong-error",
       "image-loss",
-      "omitted-middle",
+      "unverified-middle-omission",
       "file-preview",
     ])(
-      "transparently replays Pi history after a seeded %s receipt mismatch without failing the turn",
+      "fails the turn without automatic reimport after a seeded %s receipt mismatch, preserves Pi history, and lets the next deliberate user turn proceed normally",
       async (kind) => {
         const ctx = {
           messages: [{ role: "user", content: "receipt recovery" }],
@@ -1295,7 +1304,7 @@ describe("persistent CLI process", () => {
         const expected: any[] = [
           { type: "text", text: "PI-AUTHORITATIVE-ONE" },
         ];
-        if (kind === "omitted-middle")
+        if (kind === "unverified-middle-omission")
           expected[0].text +=
             "x".repeat(7479) + "MIDDLE_ORACLE_43" + "y".repeat(7500);
         if (kind === "file-preview")
@@ -1311,7 +1320,7 @@ describe("persistent CLI process", () => {
               toolCallId: "one",
               toolName: "x",
               content: expected,
-              isError: kind === "omitted-middle",
+              isError: kind === "unverified-middle-omission",
             },
             {
               role: "toolResult",
@@ -1322,7 +1331,8 @@ describe("persistent CLI process", () => {
             { role: "user", content: "NEWEST-QUEUED-USER" },
           ],
         };
-        streamViaCli(model, next, opts("receipt-recovery") as any);
+        const onNotice = vi.fn();
+        streamViaCli(model, next, opts("receipt-recovery", { onNotice }) as any);
         await vi.advanceTimersByTimeAsync(0);
         expect(answers).toHaveLength(2);
         // Unverified body frames may race ahead of their tool-result receipt.
@@ -1338,10 +1348,13 @@ describe("persistent CLI process", () => {
                 {
                   type: "tool_result",
                   tool_use_id: "one",
-                  is_error: kind === "wrong-error" || kind === "omitted-middle",
+                  is_error:
+                    kind === "wrong-error" ||
+                    kind === "unverified-middle-omission",
                   content:
-                    kind === "omitted-middle"
-                      ? expected[0].text.slice(0, 5000) +
+                    kind === "unverified-middle-omission"
+                      ? "!" +
+                        expected[0].text.slice(1, 5000) +
                         `\n\n... [${expected[0].text.length - 10000} characters truncated] ...\n\n` +
                         expected[0].text.slice(-5000)
                       : kind === "file-preview"
@@ -1365,6 +1378,41 @@ describe("persistent CLI process", () => {
         expect(written(old).join("")).not.toContain("NEWEST-QUEUED-USER");
         old.emit("close", 0, null);
         await vi.advanceTimersByTimeAsync(0);
+
+        // No automatic tool-enabled reimport: the current turn fails explicitly.
+        expect(spawn).toHaveBeenCalledTimes(1);
+        expect(answers).toHaveLength(2);
+        expect(parkedCliProcessCount()).toBe(0);
+        expect(onNotice).not.toHaveBeenCalled();
+
+        const failedEvents = MockStream.mock.instances[1]._events;
+        expect(JSON.stringify(failedEvents)).not.toContain("UNSAFE-OLD-BODY");
+        const errEvent = failedEvents.find((e: any) => e.type === "error");
+        expect(errEvent).toBeDefined();
+        expect(errEvent.reason).toBe("error");
+        expect(errEvent.error.stopReason).toBe("error");
+        expect(errEvent.error.content).toEqual([]);
+        expect(errEvent.error.usage.input).toBe(50);
+        expect(isRetryableAssistantError(errEvent.error)).toBe(false);
+        const msg = String(errEvent.error.errorMessage);
+        expect(msg).toContain("unverified tool-result receipt");
+        expect(msg).toContain("may already have taken effect");
+        expect(msg).toContain("without automatic reimport");
+        expect(msg).not.toContain("PI-AUTHORITATIVE-ONE");
+        expect(msg).not.toContain("CORRUPTED");
+        expect(msg).not.toContain("MIDDLE_ORACLE_43");
+        expect(msg).not.toContain("TAIL_ORACLE_500K");
+
+        // Deliberate next user turn imports Pi's full authoritative history onto a fresh CLI.
+        const followup = {
+          messages: [
+            ...next.messages,
+            errEvent.error,
+            { role: "user", content: "DELIBERATE-NEXT-TURN" },
+          ],
+        };
+        streamViaCli(model, followup, opts("receipt-recovery") as any);
+        await vi.advanceTimersByTimeAsync(0);
         expect(spawn).toHaveBeenCalledTimes(2);
         expect(spawnArgs(1)).not.toContain("--resume");
         const fresh = procAt(1);
@@ -1373,32 +1421,272 @@ describe("persistent CLI process", () => {
           "PI-AUTHORITATIVE-ONE",
           "PI-AUTHORITATIVE-TWO",
           "NEWEST-QUEUED-USER",
+          "DELIBERATE-NEXT-TURN",
         ])
           expect(replay).toContain(body);
         expect(replay).not.toContain("CORRUPTED");
         if (kind === "image-loss") expect(replay).toContain("cGk=");
-        if (kind === "omitted-middle" || kind === "file-preview") {
+        if (kind === "unverified-middle-omission" || kind === "file-preview") {
           expect(replay).toContain(expected[0].text);
           expect(JSON.parse(written(fresh)[0]).type).toBe("user");
         }
         fresh.stdout.write(
           startCycle({ input_tokens: 300 }) +
-            text("RECOVERED") +
+            text("CONTINUED-NORMALLY") +
             endCycle("end_turn") +
             result(),
         );
         await vi.advanceTimersByTimeAsync(0);
-        const events = MockStream.mock.instances[1]._events;
-        expect(events.some((e: any) => e.type === "error")).toBe(false);
-        expect(JSON.stringify(events)).not.toContain("UNSAFE-OLD-BODY");
-        expect(doneOf(1).message.content).toEqual([
-          { type: "text", text: "RECOVERED" },
+        expect(doneOf(2).message.content).toEqual([
+          { type: "text", text: "CONTINUED-NORMALLY" },
         ]);
-        expect(doneOf(1).message.usage.input).toBe(350); // Failed request's observed 50 + fresh 300, each once.
-        expect(answers).toHaveLength(2); // Replay never re-dispatches completed tool effects.
+        expect(doneOf(2).message.usage.input).toBe(300);
+        expect(answers).toHaveLength(2);
         expect(parkedCliProcessCount()).toBe(1);
       },
     );
+
+    it("does not deduplicate identical tool arguments across deliberate turns after a receipt failure", async () => {
+      const ctx = {
+        messages: [{ role: "user", content: "run tool once" }],
+      };
+      streamViaCli(model, ctx, opts("no-arg-dedup") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const old = procAt(0);
+      old.stdout.write(
+        startCycle({ input_tokens: 5 }) +
+          handoffToolUse("call-1", "mcp__custom-tools__x", { cmd: "same-arg" }) +
+          endCycle("tool_use"),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const answers1: HandoffResult[] = [];
+      dispatchRawHandoffCall(cliIdOf(0), {
+        toolUseId: "call-1",
+        name: "x",
+        arguments: { cmd: "same-arg" },
+        respond: (r) => answers1.push(r),
+      });
+      const turn1Handoff = {
+        messages: [
+          ...ctx.messages,
+          doneOf(0).message,
+          {
+            role: "toolResult",
+            toolCallId: "call-1",
+            toolName: "x",
+            content: [{ type: "text", text: "FIRST-RESULT" }],
+            isError: true,
+          },
+        ],
+      };
+      streamViaCli(model, turn1Handoff, opts("no-arg-dedup") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      old.stdout.write(
+        line({
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call-1",
+                is_error: true,
+                content: [{ type: "text", text: "TAMPERED" }],
+              },
+            ],
+          },
+        }),
+      );
+      old.emit("close", 0, null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const err1 = MockStream.mock.instances[1]._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(err1?.error.stopReason).toBe("error");
+
+      // Deliberate next user turn requests the exact same tool & arguments again.
+      const turn2 = {
+        messages: [
+          ...turn1Handoff.messages,
+          err1.error,
+          { role: "user", content: "Please run it again intentionally" },
+        ],
+      };
+      streamViaCli(model, turn2, opts("no-arg-dedup") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(2);
+      const fresh = procAt(1);
+      fresh.stdout.write(
+        startCycle({ input_tokens: 12 }) +
+          handoffToolUse("call-2", "mcp__custom-tools__x", { cmd: "same-arg" }) +
+          endCycle("tool_use"),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(doneOf(2).reason).toBe("toolUse");
+      expect(doneOf(2).message.content).toEqual([
+        expect.objectContaining({
+          type: "toolCall",
+          id: "call-2",
+          name: "x",
+          arguments: { cmd: "same-arg" },
+        }),
+      ]);
+      const answers2: HandoffResult[] = [];
+      dispatchRawHandoffCall(cliIdOf(1), {
+        toolUseId: "call-2",
+        name: "x",
+        arguments: { cmd: "same-arg" },
+        respond: (r) => answers2.push(r),
+      });
+      const turn2Handoff = {
+        messages: [
+          ...turn2.messages,
+          doneOf(2).message,
+          {
+            role: "toolResult",
+            toolCallId: "call-2",
+            toolName: "x",
+            content: [{ type: "text", text: "SECOND-RESULT" }],
+            isError: false,
+          },
+        ],
+      };
+      streamViaCli(model, turn2Handoff, opts("no-arg-dedup") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answers2).toHaveLength(1);
+      fresh.stdout.write(
+        line({
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "call-2",
+                is_error: false,
+                content: [{ type: "text", text: "SECOND-RESULT" }],
+              },
+            ],
+          },
+        }) +
+          startCycle({ input_tokens: 15 }) +
+          text("SECOND-RUN-DONE") +
+          endCycle("end_turn") +
+          result(),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(doneOf(3).message.content).toEqual([
+        { type: "text", text: "SECOND-RUN-DONE" },
+      ]);
+      expect(parkedCliProcessCount()).toBe(1);
+    });
+
+    it("accepts a verified long-error middle omission on the warm process without retiring, reimporting, or re-running the tool", async () => {
+      const fixture = JSON.parse(
+        readFileSync(
+          join(__dirname, "fixtures", "long-error-middle-omission.json"),
+          "utf8",
+        ),
+      );
+      const onNotice = vi.fn();
+      const ctx = {
+        messages: [
+          {
+            role: "user",
+            content:
+              "Run bash with command: node print_long_err.cjs and report ERR_HEAD and ERR_TAIL.",
+          },
+        ],
+      };
+      streamViaCli(model, ctx, opts("verified-long-error", { onNotice }) as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = procAt(0);
+      proc.stdout.write(
+        startCycle({ input_tokens: 10 }) +
+          handoffToolUse(fixture.toolUseId, "mcp__custom-tools__bash", {
+            command: fixture.command,
+          }) +
+          endCycle("tool_use"),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const answers: HandoffResult[] = [];
+      dispatchRawHandoffCall(cliIdOf(0), {
+        toolUseId: fixture.toolUseId,
+        name: "bash",
+        arguments: { command: fixture.command },
+        respond: (r) => answers.push(r),
+      });
+      const next = {
+        messages: [
+          ...ctx.messages,
+          doneOf(0).message,
+          {
+            role: "toolResult",
+            toolCallId: fixture.toolUseId,
+            toolName: "bash",
+            content: [{ type: "text", text: fixture.rawError }],
+            isError: true,
+          },
+        ],
+      };
+      streamViaCli(model, next, opts("verified-long-error", { onNotice }) as any);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answers).toHaveLength(1);
+      proc.stdout.write(
+        line({
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: fixture.toolUseId,
+                is_error: true,
+                content: fixture.echo,
+              },
+            ],
+          },
+        }) +
+          startCycle({ input_tokens: 20 }) +
+          text("ERR_HEAD=EHEAD_6104 ERR_TAIL=ETAIL_9935") +
+          endCycle("end_turn") +
+          result(),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      // Warm process survived: zero retirement, zero reimport, single tool execution.
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(answers).toHaveLength(1);
+      expect(parkedCliProcessCount()).toBe(1);
+      expect(doneOf(1).reason).toBe("stop");
+      expect(doneOf(1).message.content).toEqual([
+        { type: "text", text: "ERR_HEAD=EHEAD_6104 ERR_TAIL=ETAIL_9935" },
+      ]);
+      expect(onNotice).toHaveBeenCalledOnce();
+      const notice = String(onNotice.mock.calls[0][0]);
+      expect(notice).toContain(String(fixture.expectedEvidence.omittedChars));
+      expect(notice).toContain(String(fixture.expectedEvidence.originalChars));
+      expect(notice).not.toContain("EHEAD_6104");
+      expect(notice).not.toContain("EMID_4402");
+      expect(notice).not.toContain("ETAIL_9935");
+
+      await flushRequestLedger();
+      const { packageLedgerDir } = await import("../src/data-dir");
+      const rows = readFileSync(join(packageLedgerDir(), "retire.log"), "utf8")
+        .trim()
+        .split("\n")
+        .map((row) => JSON.parse(row))
+        .filter((row) => row.piSessionId === "verified-long-error");
+      expect(
+        rows.filter((row) => row.type === "tool_result_vendor_truncation"),
+      ).toEqual([
+        expect.objectContaining({
+          toolUseId: fixture.toolUseId,
+          ...fixture.expectedEvidence,
+        }),
+      ]);
+      expect(rows.filter((row) => row.type === "retire")).toEqual([]);
+    });
 
     it("writes a steer only after the tool turn's interrupted result, and accepts the real user echo", async () => {
       const ctx = {
@@ -1855,7 +2143,7 @@ describe("persistent CLI process", () => {
       ).toHaveLength(1);
       expect(written(proc).join("")).toContain('"interrupt"');
       proc.stdout.write(
-        result({ subtype: "error_during_execution", is_error: true }),
+        result({ subtype: "error_during_execution", is_error: true, num_turns: 0 }),
       );
       await vi.advanceTimersByTimeAsync(0);
       const users = written(proc)
@@ -1953,7 +2241,7 @@ describe("persistent CLI process", () => {
       expect(parkedCliProcessCount()).toBe(1);
     });
 
-    it("fails closed without a consumption echo and preserves observed usage", async () => {
+    it("fails closed without a consumption echo and keeps a negative usage remainder unknown", async () => {
       const { proc, next } = await steeredHandoff();
       proc.stdout.write(
         startCycle({ input_tokens: 10 }) +
@@ -1976,7 +2264,19 @@ describe("persistent CLI process", () => {
           type: "error",
           error: expect.objectContaining({
             errorMessage: "Claude CLI ended before confirming the queued steer",
-            usage: expect.objectContaining({ input: 10, output: 4 }),
+            usage: expect.objectContaining({
+              input: 10, output: null,
+              transport: expect.objectContaining({
+                reason: expect.stringMatching(/counter sources disagree/),
+                reconciliation: expect.objectContaining({ results: expect.arrayContaining([expect.objectContaining({
+                  episodeBeforeResult: { input_tokens: 10, output_tokens: 4 },
+                  alreadyReported: { input_tokens: 1, output_tokens: 5 },
+                  mainTurn: { input_tokens: 10, output_tokens: 4 },
+                  negativeRemainders: { output_tokens: -1 },
+                  billedForEpisode: { input_tokens: 10 },
+                })]) }),
+              }),
+            }),
           }),
         }),
       ]);
@@ -1996,6 +2296,53 @@ describe("persistent CLI process", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(spawn).toHaveBeenCalledTimes(2);
       expect(written(procAt(1)).join("")).toContain("steer first");
+    });
+
+    it("flags uncertainty from a negative usage remainder alone", async () => {
+      const { proc } = await steeredHandoff();
+      // Streamed input stays at or below its remainder (5 <= 9), so the
+      // observed-greater-than-remaining check cannot trip. The negative
+      // output remainder is the only disagreement.
+      proc.stdout.write(
+        startCycle({ input_tokens: 5 }) +
+          text("OLD ANSWER") +
+          endCycle("end_turn", 4) +
+          result({
+            num_turns: 1,
+            result: "OLD FALLBACK",
+            usage: { input_tokens: 10, output_tokens: 4 },
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const events = MockStream.mock.instances[1]._events;
+      const terminals = events.filter(
+        (e: any) => e.type === "error" || e.type === "done",
+      );
+      expect(terminals).toEqual([
+        expect.objectContaining({
+          type: "error",
+          error: expect.objectContaining({
+            errorMessage: "Claude CLI ended before confirming the queued steer",
+            usage: expect.objectContaining({
+              input: 9, output: null,
+              transport: expect.objectContaining({
+                reason: expect.stringMatching(/counter sources disagree/),
+                reconciliation: expect.objectContaining({ results: expect.arrayContaining([expect.objectContaining({
+                  episodeBeforeResult: { input_tokens: 5, output_tokens: 4 },
+                  alreadyReported: { input_tokens: 1, output_tokens: 5 },
+                  mainTurn: { input_tokens: 10, output_tokens: 4 },
+                  wholeTurnTotal: { input_tokens: 10, output_tokens: 4 },
+                  remainingForEpisode: { input_tokens: 9 },
+                  negativeRemainders: { output_tokens: -1 },
+                  billedForEpisode: { input_tokens: 9 },
+                })]) }),
+              }),
+            }),
+          }),
+        }),
+      ]);
+      expect(parkedCliProcessCount()).toBe(0);
+      expect(proc.stdin.end).toHaveBeenCalled();
     });
 
     it.each([
@@ -2440,30 +2787,27 @@ describe("persistent CLI process", () => {
       old.stdout.write(receipt("one", "CORRUPT"));
       await vi.advanceTimersByTimeAsync(0);
     }
-    async function completeFresh() {
-      procAt(1).stdout.write(
-        startCycle({ input_tokens: 300 }) +
-          text("RECOVERED") +
-          endCycle("end_turn") +
-          result(),
-      );
-      await vi.advanceTimersByTimeAsync(0);
-    }
-    it("does not start replacement until old process exit is observed", async () => {
+    it("does not finish the failed turn until old process exit is observed", async () => {
       const { old } = await prepare();
       // Withhold the fake process's termination event, not the signal request.
       old.kill.mockReturnValue(true);
       await corrupt(old);
       expect(spawn).toHaveBeenCalledTimes(1);
+      expect(MockStream.mock.instances[1]._events).toHaveLength(0);
       // Existing runtime grace path, not an invented timeout.
       await vi.advanceTimersByTimeAsync(2500);
       expect(old.kill).toHaveBeenCalledWith("SIGKILL");
       expect(old.exitCode).toBeNull();
       expect(spawn).toHaveBeenCalledTimes(1);
+      expect(MockStream.mock.instances[1]._events).toHaveLength(0);
       old.emit("close", 0, null);
       await vi.advanceTimersByTimeAsync(0);
-      expect(spawn).toHaveBeenCalledTimes(2);
-      await completeFresh();
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const e = MockStream.mock.instances[1]._events.find(
+        (ev: any) => ev.type === "error",
+      );
+      expect(e?.reason).toBe("error");
+      expect(e?.error.usage.input).toBe(50);
     });
     it("keeps observed failed-attempt final counters during retirement", async () => {
       const { old } = await prepare();
@@ -2474,10 +2818,13 @@ describe("persistent CLI process", () => {
       );
       old.emit("close", 0, null);
       await vi.advanceTimersByTimeAsync(0);
-      await completeFresh();
-      expect(doneOf(1).message.usage).toMatchObject({ input: 350, output: 22 });
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const e = MockStream.mock.instances[1]._events.find(
+        (ev: any) => ev.type === "error",
+      );
+      expect(e?.error.usage).toMatchObject({ input: 50, output: 17 });
     });
-    it("keeps failed-attempt counters when recovery is aborted", async () => {
+    it("keeps failed-attempt counters when retirement wait is aborted", async () => {
       const controller = new AbortController();
       const { old } = await prepare({ signal: controller.signal });
       await corrupt(old);
@@ -2491,7 +2838,7 @@ describe("persistent CLI process", () => {
       expect(e.reason).toBe("aborted");
       expect(e.error.usage.input).toBe(50);
     });
-    it("respects lifecycle teardown during receipt recovery", async () => {
+    it("respects lifecycle teardown during receipt retirement", async () => {
       const { old } = await prepare();
       await corrupt(old);
       const teardown = retireAllCliProcesses("session_shutdown");
@@ -2499,12 +2846,34 @@ describe("persistent CLI process", () => {
       await teardown;
       await vi.advanceTimersByTimeAsync(0);
       expect(spawn).toHaveBeenCalledTimes(1);
+      const e = MockStream.mock.instances[1]._events.find(
+        (ev: any) => ev.type === "error",
+      );
+      expect(e?.reason).toBe("aborted");
     });
 
-    it("preserves recovered counters when the fresh attempt fails normally", async () => {
-      const { old } = await prepare();
+    it("keeps failed-receipt and deliberate-followup counters separate when the followup fails normally", async () => {
+      const { old, next } = await prepare();
       await corrupt(old);
       old.emit("close", 0, null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const failed1 = MockStream.mock.instances[1]._events.find(
+        (e: any) => e.type === "error",
+      );
+      expect(failed1.error.usage.input).toBe(50);
+
+      streamViaCli(
+        model,
+        {
+          messages: [
+            ...next.messages,
+            failed1.error,
+            { role: "user", content: "NEXT-DELIBERATE-USER" },
+          ],
+        },
+        opts("challenge") as any,
+      );
       await vi.advanceTimersByTimeAsync(0);
       const fresh = procAt(1);
       fresh.stdout.write(
@@ -2517,10 +2886,10 @@ describe("persistent CLI process", () => {
           }),
       );
       await vi.advanceTimersByTimeAsync(0);
-      const e = MockStream.mock.instances[1]._events.find(
+      const failed2 = MockStream.mock.instances[2]._events.find(
         (e: any) => e.type === "error",
       );
-      expect(e.error.usage.input).toBe(350);
+      expect(failed2.error.usage.input).toBe(300);
     });
 
     it("prepares the effective Pi payload and tool catalog once per provider call", async () => {
@@ -2530,10 +2899,13 @@ describe("persistent CLI process", () => {
       await corrupt(old);
       old.emit("close", 0, null);
       await vi.advanceTimersByTimeAsync(0);
-      await completeFresh();
+      expect(spawn).toHaveBeenCalledTimes(1);
       expect(onPayload).toHaveBeenCalledTimes(1);
       expect(prepareMcpConfig).toHaveBeenCalledTimes(1);
-      expect(doneOf(1).message.usage.totalTokens).toBe(300);
+      const e = MockStream.mock.instances[1]._events.find(
+        (ev: any) => ev.type === "error",
+      );
+      expect(e?.error.usage.totalTokens).toBe(50);
     });
     it("quarantines successful parallel receipts behind asynchronous response hook", async () => {
       let release!: () => void;
@@ -2561,7 +2933,7 @@ describe("persistent CLI process", () => {
       expect(answers).toHaveLength(2);
       expect(spawn).toHaveBeenCalledTimes(1);
     });
-    it("replays after partial parallel receipt success without dispatching completed effects", async () => {
+    it("fails without automatic reimport after partial parallel receipt mismatch without publishing unsafe bodies", async () => {
       const { old, answers } = await prepare();
       old.stdout.write(receipt("one", "ONE"));
       old.stdout.write(startCycle({ input_tokens: 50 }) + text("UNSAFE"));
@@ -2569,20 +2941,33 @@ describe("persistent CLI process", () => {
       await vi.advanceTimersByTimeAsync(0);
       old.emit("close", 0, null);
       await vi.advanceTimersByTimeAsync(0);
-      await completeFresh();
+      expect(spawn).toHaveBeenCalledTimes(1);
       expect(answers).toHaveLength(2);
-      expect(doneOf(1).message.content).toEqual([
-        { type: "text", text: "RECOVERED" },
-      ]);
-      expect(
-        JSON.stringify(MockStream.mock.instances[1]._events),
-      ).not.toContain("UNSAFE");
-      expect(doneOf(1).message.usage.input).toBe(350);
+      const events = MockStream.mock.instances[1]._events;
+      expect(JSON.stringify(events)).not.toContain("UNSAFE");
+      const e = events.find((ev: any) => ev.type === "error");
+      expect(e?.reason).toBe("error");
+      expect(e?.error.usage.input).toBe(50);
     });
-    it("does not rebill recovered usage after a fresh-process handoff", async () => {
+    it("does not rebill prior failed-receipt usage across a fresh-process handoff on the next user turn", async () => {
       const { old, next } = await prepare();
       await corrupt(old);
       old.emit("close", 0, null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const failed = MockStream.mock.instances[1]._events.find(
+        (ev: any) => ev.type === "error",
+      );
+      expect(failed.error.usage.input).toBe(50);
+
+      const turn2 = {
+        messages: [
+          ...next.messages,
+          failed.error,
+          { role: "user", content: "NEXT-USER-HANDOFF" },
+        ],
+      };
+      streamViaCli(model, turn2, opts("challenge") as any);
       await vi.advanceTimersByTimeAsync(0);
       const fresh = procAt(1);
       fresh.stdout.write(
@@ -2591,7 +2976,7 @@ describe("persistent CLI process", () => {
           endCycle("tool_use"),
       );
       await vi.advanceTimersByTimeAsync(0);
-      expect(doneOf(1).message.usage.input).toBe(350);
+      expect(doneOf(2).message.usage.input).toBe(300);
       dispatchHandoffCall(cliIdOf(1), {
         toolUseId: "three",
         name: "z",
@@ -2602,8 +2987,8 @@ describe("persistent CLI process", () => {
         model,
         {
           messages: [
-            ...next.messages,
-            doneOf(1).message,
+            ...turn2.messages,
+            doneOf(2).message,
             {
               role: "toolResult",
               toolCallId: "three",
@@ -2623,10 +3008,10 @@ describe("persistent CLI process", () => {
       );
       await vi.advanceTimersByTimeAsync(0);
       expect(spawn).toHaveBeenCalledTimes(2);
-      expect(doneOf(2).message.usage).toMatchObject({ input: 400, output: 10 });
+      expect(doneOf(3).message.usage).toMatchObject({ input: 400, output: 10 });
     });
 
-    describe("recovered-attempt usage accounting", () => {
+    describe("post-failure followup usage accounting", () => {
       function init() {
         return line({
           type: "system",
@@ -2635,18 +3020,32 @@ describe("persistent CLI process", () => {
           model: model.id,
         });
       }
-      async function recovered(extra: any = {}) {
-        const fixture = await prepare(extra);
+      async function freshFollowup(extra: any = {}) {
+        const fixture = await prepare();
         await corrupt(fixture.old);
         fixture.old.emit("close", 0, null);
         await vi.advanceTimersByTimeAsync(0);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const failed = MockStream.mock.instances[1]._events.find(
+          (ev: any) => ev.type === "error",
+        );
+        expect(failed?.error.usage.input).toBe(50);
+        const followup = {
+          messages: [
+            ...fixture.next.messages,
+            failed.error,
+            { role: "user", content: "DELIBERATE-FOLLOWUP" },
+          ],
+        };
+        streamViaCli(model, followup, opts("challenge", extra) as any);
+        await vi.advanceTimersByTimeAsync(0);
         expect(spawn).toHaveBeenCalledTimes(2);
-        return { ...fixture, fresh: procAt(1) };
+        return { ...fixture, followup, fresh: procAt(1) };
       }
       it("bills observed fresh-attempt usage when a deferred response hook rejects", async () => {
         let reject!: (e: Error) => void;
         const gate = new Promise<void>((_r, j) => (reject = j));
-        const { fresh } = await recovered({
+        const { fresh } = await freshFollowup({
           onResponse: async () => {
             await gate;
           },
@@ -2661,19 +3060,19 @@ describe("persistent CLI process", () => {
         await vi.advanceTimersByTimeAsync(0);
         reject(new Error("hook rejected"));
         await vi.advanceTimersByTimeAsync(0);
-        const e = MockStream.mock.instances[1]._events.find(
+        const e = MockStream.mock.instances[2]._events.find(
           (e: any) => e.type === "error",
         );
         expect(
-          JSON.stringify(MockStream.mock.instances[1]._events),
+          JSON.stringify(MockStream.mock.instances[2]._events),
         ).not.toContain("QUARANTINED-FRESH");
-        expect(e.error.usage).toMatchObject({ input: 350, output: 7 });
+        expect(e.error.usage).toMatchObject({ input: 300, output: 7 });
       });
       it("bills fresh usage on abort after its result is buffered behind the response hook", async () => {
         let release!: () => void;
         const gate = new Promise<void>((r) => (release = r));
         const controller = new AbortController();
-        const { fresh } = await recovered({
+        const { fresh } = await freshFollowup({
           signal: controller.signal,
           onResponse: async () => {
             await gate;
@@ -2691,41 +3090,149 @@ describe("persistent CLI process", () => {
         await vi.advanceTimersByTimeAsync(0);
         release();
         await vi.advanceTimersByTimeAsync(0);
-        const e = MockStream.mock.instances[1]._events.find(
+        const e = MockStream.mock.instances[2]._events.find(
           (e: any) => e.type === "error",
         );
         expect(e.reason).toBe("aborted");
         expect(
-          JSON.stringify(MockStream.mock.instances[1]._events),
+          JSON.stringify(MockStream.mock.instances[2]._events),
         ).not.toContain("QUARANTINED-FRESH");
-        expect(e.error.usage).toMatchObject({ input: 350, output: 7 });
+        expect(e.error.usage).toMatchObject({ input: 300, output: 7 });
       });
-      it("bills missing partial receipt terminal failure without accepting old bodies", async () => {
+      it("fails a missing partial receipt without publishing its body, bills it, and records the cause", async () => {
         const { old } = await prepare();
         old.stdout.write(receipt("one", "ONE"));
+        // "two" is never echoed. The model calls a further Pi tool, which Pi has
+        // not seen because every frame is held behind the missing receipt.
         old.stdout.write(
           startCycle({ input_tokens: 50 }) +
-            text("UNCONFIRMED-BODY") +
-            endCycle("end_turn", 17) +
-            result({ usage: { input_tokens: 51, output_tokens: 22 } }),
+            handoffToolUse("three", "mcp__custom-tools__z", {}) +
+            endCycle("tool_use", 3),
         );
         await vi.advanceTimersByTimeAsync(0);
-        const e = MockStream.mock.instances[1]._events.find(
-          (e: any) => e.type === "error",
+        const refused: any[] = [];
+        dispatchRawHandoffCall(cliIdOf(0), {
+          toolUseId: "three",
+          name: "z",
+          arguments: {},
+          respond: (r) => refused.push(r),
+        });
+        expect(refused[0]?.isError).toBe(true);
+        old.stdout.write(
+          line({
+            type: "user",
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "three", content: "REFUSED-BODY", is_error: true }],
+            },
+          }) +
+            startCycle({ input_tokens: 60 }) +
+            text("UNCONFIRMED-BODY") +
+            endCycle("end_turn", 14) +
+            result({ usage: { input_tokens: 111, output_tokens: 17 } }),
         );
-        expect(e.reason).toBe("error");
-        expect(
-          JSON.stringify(MockStream.mock.instances[1]._events),
-        ).not.toContain("UNCONFIRMED-BODY");
-        expect(e.error.usage).toMatchObject({ input: 50, output: 17 });
+        await vi.advanceTimersByTimeAsync(0);
         expect(spawn).toHaveBeenCalledTimes(1);
+        const events = MockStream.mock.instances[1]._events;
+        const e = events.find((ev: any) => ev.type === "error");
+        expect(e?.reason).toBe("error");
+        expect(e.error.errorMessage).toContain("may already have taken effect");
+        expect(JSON.stringify(events)).not.toContain("UNCONFIRMED-BODY");
+        expect(e.error.usage).toMatchObject({ input: 110, output: 17 });
+        await flushRequestLedger();
+        const { packageLedgerDir } = await import("../src/data-dir");
+        const raw = readFileSync(join(packageLedgerDir(), "retire.log"), "utf8");
+        const rows = raw.trim().split("\n").map((l) => JSON.parse(l));
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            type: "handoff_call_refused",
+            toolUseId: "three",
+            reason: "unmatched",
+            unconfirmedToolUseIds: ["two"],
+          }),
+        );
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            type: "user_frame_while_unconfirmed",
+            waitingFor: ["two"],
+            toolResultIds: ["three"],
+            parentToolUseId: false,
+          }),
+        );
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            type: "handoff_unconfirmed",
+            unconfirmedToolUseIds: ["two"],
+            heldToolUseIds: ["three"],
+            trigger: "result_while_pending",
+            runtimeDirRemoved: false,
+          }),
+        );
+        expect(raw).not.toContain("UNCONFIRMED-BODY");
+        expect(raw).not.toContain("REFUSED-BODY");
+      });
+
+      it("names a deleted runtime directory", async ({ onTestFinished }) => {
+        const { existingRuntimeDir, resetRuntimeDirForTests } = await import("../src/runtime-dir");
+        const { old } = await prepare();
+        const dir = existingRuntimeDir();
+        expect(dir).toBeDefined();
+        // A failed assertion must not leave later tests on a deleted path.
+        onTestFinished(() => resetRuntimeDirForTests());
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        onTestFinished(() => warn.mockRestore());
+        // What the reviewer runs did: clean $TMPDIR/pi-claude-*.
+        rmSync(dir!, { recursive: true, force: true });
+        old.stdout.write(receipt("one", "ONE"));
+        old.stdout.write(
+          startCycle({ input_tokens: 50 }) + text("UNCONFIRMED-BODY") + endCycle("end_turn", 17) + result(),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const e = MockStream.mock.instances[1]._events.find((ev: any) => ev.type === "error");
+        expect(e?.error.errorMessage).toContain("runtime directory is missing or no longer accessible");
+        expect(e?.error.errorMessage).toContain("Restart Pi");
+        // The path stays out of Pi's retry classifier input (a directory
+        // name like job-503-... must not schedule a retry after a tool ran).
+        expect(e?.error.errorMessage).not.toContain(dir);
+        expect(isRetryableAssistantError(e.error)).toBe(false);
+        expect(warn.mock.calls.flat().join("\n")).toContain(`runtime directory ${dir} is missing`);
+        expect(JSON.stringify(MockStream.mock.instances[1]._events)).not.toContain("UNCONFIRMED-BODY");
+        await flushRequestLedger();
+        const { packageLedgerDir } = await import("../src/data-dir");
+        const rows = readFileSync(join(packageLedgerDir(), "retire.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            type: "handoff_unconfirmed",
+            runtimeDirRemoved: true,
+          }),
+        );
+      });
+
+      it("keeps the strict failure when the missing receipt meets a user abort", async () => {
+        const controller = new AbortController();
+        const { old } = await prepare({ signal: controller.signal });
+        old.stdout.write(receipt("one", "ONE"));
+        old.stdout.write(startCycle({ input_tokens: 50 }) + text("UNCONFIRMED-BODY"));
+        await vi.advanceTimersByTimeAsync(0);
+        controller.abort();
+        old.stdout.write(
+          endCycle("end_turn", 17) +
+            result({ usage: { input_tokens: 51, output_tokens: 22 } }),
+        );
+        old.emit("close", 0, null);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const e = MockStream.mock.instances[1]._events.find((ev: any) => ev.type === "error");
+        expect(e?.reason).toBe("aborted");
+        expect(JSON.stringify(MockStream.mock.instances[1]._events)).not.toContain("UNCONFIRMED-BODY");
       });
 
       it("does not move the aborted hooked attempt's spend onto the next warm user", async () => {
         let release!: () => void;
         const gate = new Promise<void>((r) => (release = r));
         const controller = new AbortController();
-        const { fresh, next } = await recovered({
+        const { fresh, followup } = await freshFollowup({
           signal: controller.signal,
           onResponse: async () => {
             await gate;
@@ -2750,14 +3257,14 @@ describe("persistent CLI process", () => {
         controller.abort();
         release();
         await vi.advanceTimersByTimeAsync(0);
-        const e = MockStream.mock.instances[1]._events.find(
+        const e = MockStream.mock.instances[2]._events.find(
           (e: any) => e.type === "error",
         );
         streamViaCli(
           model,
           {
             messages: [
-              ...next.messages,
+              ...followup.messages,
               e.error,
               { role: "user", content: "NEXT-WARM-USER" },
             ],
@@ -2773,7 +3280,7 @@ describe("persistent CLI process", () => {
             result({ modelUsage: mu(700, 18) }),
         );
         await vi.advanceTimersByTimeAsync(0);
-        expect(doneOf(2).message.usage).toMatchObject({
+        expect(doneOf(3).message.usage).toMatchObject({
           input: 400,
           output: 11,
           totalTokens: 400,
@@ -2787,7 +3294,7 @@ describe("persistent CLI process", () => {
             let release!: () => void;
             const gate = new Promise<void>((r) => (release = r));
             const controller = new AbortController();
-            const { fresh } = await recovered({
+            const { fresh } = await freshFollowup({
               signal: controller.signal,
               onResponse: async () => {
                 await gate;
@@ -2808,19 +3315,19 @@ describe("persistent CLI process", () => {
             fresh.emit("close", null, "SIGKILL");
             if (shutdown) await shutdown;
             await vi.advanceTimersByTimeAsync(0);
-            const events = MockStream.mock.instances[1]._events;
+            const events = MockStream.mock.instances[2]._events;
             expect(JSON.stringify(events)).not.toContain("NEVER-PUBLISH");
             const e = events.find((e: any) => e.type === "error");
             expect(e.reason).toBe("aborted");
             expect(e.error.usage).toMatchObject({
-              input: 350,
+              input: 300,
               totalTokens: 300,
             });
           },
         );
         it("handles synchronous abort inside response observer with buffered result exactly once", async () => {
           const controller = new AbortController();
-          const { fresh } = await recovered({
+          const { fresh } = await freshFollowup({
             signal: controller.signal,
             onResponse: async () => {
               controller.abort();
@@ -2838,13 +3345,13 @@ describe("persistent CLI process", () => {
               }),
           );
           await vi.advanceTimersByTimeAsync(0);
-          const events = MockStream.mock.instances[1]._events;
+          const events = MockStream.mock.instances[2]._events;
           expect(events.filter((e: any) => e.type === "error")).toHaveLength(1);
           expect(events.some((e: any) => e.type === "done")).toBe(false);
           expect(JSON.stringify(events)).not.toContain("NEVER-PUBLISH");
           expect(
             events.find((e: any) => e.type === "error").error.usage,
-          ).toMatchObject({ input: 350, output: 7, totalTokens: 300 });
+          ).toMatchObject({ input: 300, output: 7, totalTokens: 300 });
         });
       });
 
@@ -2866,11 +3373,13 @@ describe("persistent CLI process", () => {
         );
         old.emit("close", 0, null);
         await vi.advanceTimersByTimeAsync(0);
-        await completeFresh();
-        expect(doneOf(1).message.usage).toMatchObject({
-          input: 350,
-          output: 22,
-          totalTokens: 300,
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const e = MockStream.mock.instances[1]._events.find(
+          (ev: any) => ev.type === "error",
+        );
+        expect(e?.error.usage).toMatchObject({
+          input: 50,
+          output: 17,
         });
       });
       it("banks multiple detached cycles exactly once without their bodies", async () => {
@@ -2889,15 +3398,14 @@ describe("persistent CLI process", () => {
         );
         old.emit("close", 0, null);
         await vi.advanceTimersByTimeAsync(0);
-        await completeFresh();
-        expect(doneOf(1).message.usage).toMatchObject({
-          input: 420,
-          output: 31,
-          totalTokens: 300,
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const events = MockStream.mock.instances[1]._events;
+        const e = events.find((ev: any) => ev.type === "error");
+        expect(e?.error.usage).toMatchObject({
+          input: 120,
+          output: 26,
         });
-        expect(
-          JSON.stringify(MockStream.mock.instances[1]._events),
-        ).not.toContain("LATE-OLD-BODY");
+        expect(JSON.stringify(events)).not.toContain("LATE-OLD-BODY");
       });
       it.each(["payload", "catalog", "socket"])(
         "fences lifecycle invalidation during awaited %s preparation",
@@ -3453,7 +3961,55 @@ describe("persistent CLI process", () => {
       });
     });
 
-    it("bills a turn split across a handoff once: the finishing episode is net of what the first reported", async () => {
+    it("keeps conflicting and unassignable warm cumulative counters without rebilling them", async () => {
+      const first = { messages: [{ role: "user", content: "first" }] };
+      streamViaCli(model, first, opts("warm-usage") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = procAt(0);
+      proc.stdout.write(result({
+        result: "one",
+        modelUsage: { [model.id]: { inputTokens: 10, outputTokens: 5 } },
+        usage: { cache_creation_input_tokens: 40 },
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      const second = {
+        messages: [...first.messages, ourAssistant(doneOf(0).message.content),
+          { role: "user", content: "second" }],
+      };
+      streamViaCli(model, second, opts("warm-usage") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      proc.stdout.write(
+        startCycle({ input_tokens: 8 }) +
+          text("SECOND-BODY") +
+          endCycle("end_turn", 3) +
+          result({
+            modelUsage: { [model.id]: {
+              inputTokens: 12, outputTokens: 8, cacheCreationInputTokens: 60,
+            } },
+            usage: { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 0 },
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const { usage } = doneOf(1).message;
+      expect(usage).toMatchObject({
+        input: 8, output: 3, cacheRead: 0, cacheWrite: null, reasoning: null,
+        transport: {
+          contextTokens: 8, totalTokens: null, versionVerified: true,
+          reason: expect.stringContaining("counter sources disagree"),
+          reconciliation: {
+            results: [{
+              modelDelta: { input_tokens: 2, output_tokens: 3 },
+              processTotals: { cache_creation_input_tokens: 60 },
+              processBaseline: { input_tokens: 10, output_tokens: 5 },
+            }],
+          },
+        },
+      });
+      expect(JSON.stringify(usage.transport)).not.toContain("SECOND-BODY");
+    });
+
+    it.each([true, false])("does not rebill an unknown earlier cache subtotal (direct observation: %s)", async (directCacheRead) => {
       const ctx1 = { messages: [{ role: "user", content: "go" }] };
       streamViaCli(model, ctx1, opts("pi-G") as any);
       await vi.advanceTimersByTimeAsync(0);
@@ -3501,7 +4057,7 @@ describe("persistent CLI process", () => {
       proc.stdout.write(
         startCycle({
           input_tokens: 10,
-          cache_read_input_tokens: 1000,
+          ...(directCacheRead ? { cache_read_input_tokens: 1000 } : {}),
           cache_creation_input_tokens: 50,
         }) +
           text("done") +
@@ -3509,13 +4065,115 @@ describe("persistent CLI process", () => {
           result({ modelUsage: mu }),
       );
       await vi.advanceTimersByTimeAsync(10);
-      // Whole turn was 20/70/1000/1050; the first episode already reported 10/40/0/1000.
+      // Missing earlier cacheRead cannot authorize charging the whole cache total;
+      // only a direct observation can supply the current episode's cacheRead.
       expect(doneOf(1).message.usage).toMatchObject({
-        input: 10,
-        output: 30,
-        cacheRead: 1000,
-        cacheWrite: 50,
+        input: 10, output: 30, cacheRead: directCacheRead ? 1000 : null, cacheWrite: 50,
+        transport: {
+          reason: expect.stringMatching(/counter sources disagree or are incomplete/),
+          reconciliation: { results: [expect.objectContaining({
+            wholeTurnTotal: expect.objectContaining({ cache_read_input_tokens: 1000 }),
+            remainingForEpisode: { input_tokens: 10, output_tokens: 30, cache_creation_input_tokens: 50 },
+          })] },
+        },
       });
+    });
+
+    it("takes each episode's 1h cache writes from its own requests, never the turn-wide result split", async () => {
+      const ctx1 = { messages: [{ role: "user", content: "go" }] };
+      streamViaCli(model, ctx1, opts("pi-1h") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = procAt(0);
+      proc.stdout.write(
+        startCycle({
+          input_tokens: 10,
+          cache_creation_input_tokens: 1000,
+          cache_creation: { ephemeral_1h_input_tokens: 1000 },
+        }) +
+          handoffToolUse("t", "mcp__custom-tools__x", {}) +
+          endCycle("tool_use", 40),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      expect(doneOf(0).message.usage).toMatchObject({ cacheWrite: 1000, cacheWrite1h: 1000 });
+      dispatchHandoffCall(cliIdOf(0), { toolUseId: "t", name: "x", arguments: {}, respond: () => {} });
+      streamViaCli(
+        model,
+        {
+          messages: [
+            ...ctx1.messages,
+            ourAssistant(doneOf(0).message.content),
+            { role: "toolResult", toolCallId: "t", toolName: "x", content: [{ type: "text", text: "r" }] },
+          ],
+        },
+        opts("pi-1h") as any,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      proc.stdout.write(
+        startCycle({
+          input_tokens: 10,
+          cache_read_input_tokens: 1000,
+          cache_creation_input_tokens: 50,
+          cache_creation: { ephemeral_1h_input_tokens: 50 },
+        }) +
+          text("done") +
+          endCycle("end_turn", 30) +
+          // The envelope's usage and its 1h split cover the whole CLI turn.
+          result({
+            usage: {
+              input_tokens: 20,
+              output_tokens: 70,
+              cache_read_input_tokens: 1000,
+              cache_creation_input_tokens: 1050,
+              cache_creation: { ephemeral_1h_input_tokens: 1050 },
+            },
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      // Before the fix this episode reported cacheWrite 50 but cacheWrite1h 1050.
+      expect(doneOf(1).message.usage).toMatchObject({ cacheWrite: 50, cacheWrite1h: 50 });
+    });
+
+    it("never reports more 1h cache writes than the episode wrote when an earlier episode had no split", async () => {
+      const ctx1 = { messages: [{ role: "user", content: "go" }] };
+      streamViaCli(model, ctx1, opts("pi-1h-nosplit") as any);
+      await vi.advanceTimersByTimeAsync(0);
+      const proc = procAt(0);
+      proc.stdout.write(
+        startCycle({ input_tokens: 10, cache_creation_input_tokens: 1000 }) +
+          handoffToolUse("t", "mcp__custom-tools__x", {}) +
+          endCycle("tool_use", 40),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      dispatchHandoffCall(cliIdOf(0), { toolUseId: "t", name: "x", arguments: {}, respond: () => {} });
+      streamViaCli(
+        model,
+        {
+          messages: [
+            ...ctx1.messages,
+            ourAssistant(doneOf(0).message.content),
+            { role: "toolResult", toolCallId: "t", toolName: "x", content: [{ type: "text", text: "r" }] },
+          ],
+        },
+        opts("pi-1h-nosplit") as any,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      proc.stdout.write(
+        startCycle({ input_tokens: 10, cache_creation_input_tokens: 50 }) +
+          text("done") +
+          endCycle("end_turn", 30) +
+          result({
+            usage: {
+              input_tokens: 20,
+              output_tokens: 70,
+              cache_creation_input_tokens: 1050,
+              cache_creation: { ephemeral_1h_input_tokens: 1050 },
+            },
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      const usage = doneOf(1).message.usage;
+      expect(usage.cacheWrite).toBe(50);
+      expect(usage.cacheWrite1h ?? 0).toBeLessThanOrEqual(usage.cacheWrite);
     });
 
     it("spawns fresh when the spawn parameters differ (model switch)", async () => {

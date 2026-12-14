@@ -28,17 +28,16 @@ describe("removed configuration startup diagnostics", () => {
     register(pi as any);
     register(pi as any);
     // Delivered at session_start through Pi's notification UI, once.
-    const start = pi.on.mock.calls.find(
-      (c: any[]) => c[0] === "session_start",
-    )![1];
+    const starts = pi.on.mock.calls
+      .filter((c: any[]) => c[0] === "session_start")
+      .map((c) => c[1]);
     const notify = vi.fn();
     const ctx = {
       hasUI: true,
       ui: { notify, setStatus: vi.fn() },
       sessionManager: { getBranch: () => [] },
     };
-    await Promise.resolve(start({}, ctx)).catch(() => {});
-    await Promise.resolve(start({}, ctx)).catch(() => {});
+    for (const start of starts) await start({}, ctx);
     const retired = notify.mock.calls.filter((c: any[]) =>
       String(c[0]).includes("Ignored retired environment variables"),
     );

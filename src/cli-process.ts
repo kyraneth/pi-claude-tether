@@ -56,62 +56,7 @@ import {
 export const UNMATCHED_CALL_MESSAGE =
   "pi could not match this tool call to an assistant tool_use block";
 
-/** Four token counters, the shape both `usage` and `modelUsage` reduce to. */
-export interface Usage4 {
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_input_tokens: number;
-  cache_creation_input_tokens: number;
-}
-
-export const ZERO_USAGE: Usage4 = {
-  input_tokens: 0,
-  output_tokens: 0,
-  cache_read_input_tokens: 0,
-  cache_creation_input_tokens: 0,
-};
-
-export function addUsage(a: Usage4, b: Usage4): Usage4 {
-  return {
-    input_tokens: a.input_tokens + b.input_tokens,
-    output_tokens: a.output_tokens + b.output_tokens,
-    cache_read_input_tokens:
-      a.cache_read_input_tokens + b.cache_read_input_tokens,
-    cache_creation_input_tokens:
-      a.cache_creation_input_tokens + b.cache_creation_input_tokens,
-  };
-}
-
-/** a − b, floored at zero per component. */
-export function subUsage(a: Usage4, b: Usage4): Usage4 {
-  return {
-    input_tokens: Math.max(0, a.input_tokens - b.input_tokens),
-    output_tokens: Math.max(0, a.output_tokens - b.output_tokens),
-    cache_read_input_tokens: Math.max(
-      0,
-      a.cache_read_input_tokens - b.cache_read_input_tokens,
-    ),
-    cache_creation_input_tokens: Math.max(
-      0,
-      a.cache_creation_input_tokens - b.cache_creation_input_tokens,
-    ),
-  };
-}
-
-export function maxUsage(a: Usage4, b: Usage4): Usage4 {
-  return {
-    input_tokens: Math.max(a.input_tokens, b.input_tokens),
-    output_tokens: Math.max(a.output_tokens, b.output_tokens),
-    cache_read_input_tokens: Math.max(
-      a.cache_read_input_tokens,
-      b.cache_read_input_tokens,
-    ),
-    cache_creation_input_tokens: Math.max(
-      a.cache_creation_input_tokens,
-      b.cache_creation_input_tokens,
-    ),
-  };
-}
+import { ZERO_USAGE, type UsageCounts } from "./transport-usage.js";
 
 /** What an attached episode receives. */
 export interface EpisodeSink {
@@ -272,6 +217,8 @@ export class CliProcess implements HandoffTarget {
   readonly cliSessionId: string;
   /** Spawn parameters; a later call may only reuse the process if they match. */
   readonly signature: string;
+  /** Account choice for a live CLI reached through expired-login failover. */
+  readonly loginFailover?: { primary: string; account: string };
   /** True when proxied handoffs are on for this process. */
   readonly allowHandoff: boolean;
   readonly getStderr: () => string;
@@ -312,7 +259,7 @@ export class CliProcess implements HandoffTarget {
   exitCode: number | null | undefined;
   /** Retired by the pool or the provider; no episode may attach again. */
   retired = false;
-  /** Strict receipt failure: the provider must reimport Pi history, never resume. */
+  /** Strict receipt failure: the provider must fail this turn without automatic reimport. */
   handoffReceiptMismatch?: HandoffReceiptMismatch;
   private retirement?: Promise<void>;
   /** Cause supplied before a forced exit can race the provider's retire call. */
@@ -328,9 +275,10 @@ export class CliProcess implements HandoffTarget {
    * `result.modelUsage` is cumulative for the process. Per-turn spend is the
    * delta against the previous result.
    */
-  lastProcessTotals: Usage4 = ZERO_USAGE;
+  lastProcessTotals: UsageCounts = ZERO_USAGE;
   /** Usage already handed to pi by earlier episodes of the current turn. */
-  turnReported: Usage4 = ZERO_USAGE;
+  turnReported: UsageCounts = ZERO_USAGE;
+  readonly version?: string;
 
   private sink: EpisodeSink | undefined;
   private buffer: NdjsonMessage[] = [];
@@ -350,6 +298,17 @@ export class CliProcess implements HandoffTarget {
   get hasUnconfirmedHandoffResults(): boolean {
     return this.deliveryWaiters.size > 0;
   }
+  /**
+   * Tool-use ids whose result Pi delivered and the CLI has not echoed. After
+   * retirement or turn end clears the waiters, the ids unresolved at the
+   * first failed settlement of this delivery batch.
+   */
+  get unconfirmedHandoffIds(): string[] {
+    return this.deliveryWaiters.size
+      ? [...this.deliveryWaiters.keys()]
+      : this.unresolvedAtSettlement;
+  }
+  private unresolvedAtSettlement: string[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private closeWaiters: Array<() => void> = [];
   private onExitHandlers: Array<(code: number | null) => void> = [];
@@ -361,6 +320,8 @@ export class CliProcess implements HandoffTarget {
     options: {
       cliSessionId: string;
       signature: string;
+      version?: string;
+      loginFailover?: CliProcess["loginFailover"];
       allowHandoff: boolean;
       getStderr: () => string;
       thinking?: CliThinking;
@@ -373,6 +334,8 @@ export class CliProcess implements HandoffTarget {
     liveProcesses.add(this);
     this.cliSessionId = options.cliSessionId;
     this.signature = options.signature;
+    this.version = options.version;
+    this.loginFailover = options.loginFailover;
     this.allowHandoff = options.allowHandoff;
     this.getStderr = options.getStderr;
     this.onNotice = options.onNotice;
@@ -468,6 +431,7 @@ export class CliProcess implements HandoffTarget {
   // ---- turn I/O -----------------------------------------------------------
 
   writeUser(prompt: string | any[]): void {
+    this.unresolvedAtSettlement = [];
     this.turnActive = true;
     writeUserMessage(this.proc, prompt);
   }
@@ -477,6 +441,7 @@ export class CliProcess implements HandoffTarget {
     if (this.turnActive)
       throw new Error("Steering requires a settled CLI turn");
     const uuid = randomUUID();
+    this.unresolvedAtSettlement = [];
     try {
       this.pendingSteers.add(uuid);
       this.turnActive = true;
@@ -490,8 +455,11 @@ export class CliProcess implements HandoffTarget {
 
   /** Process-owned acknowledgements run once at stdout ingress, before hooks. */
   confirmUserEcho(message: any): void {
+    if (message.type !== "user") return;
+    // While a delivered result waits for its echo, record the shape of every
+    // other user frame (ids and flags only) so a missing receipt names its cause.
+    if (this.deliveryWaiters.size > 0) this.noteEchoWhileWaiting(message);
     if (
-      message.type !== "user" ||
       message.message?.role !== "user" ||
       message.parent_tool_use_id
     )
@@ -516,15 +484,17 @@ export class CliProcess implements HandoffTarget {
       const normalizedError =
         sameError &&
         !sameContent &&
+        !truncation &&
         (matchesTrimmedErrorEcho(receipt.result, block.content) ||
           matchesFlattenedErrorEcho(receipt.result, block.content));
       const images =
-        sameError && !sameContent && !normalizedError
+        sameError && !sameContent && !truncation && !normalizedError
           ? receiptImageDerivatives(expectedContent, observedContent)
           : undefined;
-      if (truncation)
-        this.ledger?.toolResultLoss(block.tool_use_id, truncation);
-      if (!sameError || (!sameContent && !normalizedError && !images)) {
+      if (
+        !sameError ||
+        (!sameContent && !truncation && !normalizedError && !images)
+      ) {
         // A same-ID generic denial is not the Pi result, even for isError=true.
         const expected = receiptMetadata(
           receipt.result.content,
@@ -551,6 +521,12 @@ export class CliProcess implements HandoffTarget {
         });
         return;
       }
+      if (truncation) {
+        this.ledger?.toolResultLoss(block.tool_use_id, truncation);
+        this.disclose(
+          `Claude Code clipped ${truncation.omittedChars} middle characters from a ${truncation.originalChars}-character tool error result (head and tail kept).`,
+        );
+      }
       if (normalizedError)
         this.ledger?.toolResultErrorNormalized(block.tool_use_id);
       if (images) {
@@ -560,18 +536,45 @@ export class CliProcess implements HandoffTarget {
             original.width === echoed.width && original.height === echoed.height
               ? "re-encoded"
               : "resized";
-          const notice = `Claude Code ${action} a tool-result image (${original.width}×${original.height} → ${echoed.width}×${echoed.height}); headers checked only, not pixel identity.`;
-          try {
-            if (this.onNotice) this.onNotice(notice);
-            else console.warn(notice);
-          } catch {
-            console.warn(notice);
-          }
+          this.disclose(
+            `Claude Code ${action} a tool-result image (${original.width}×${original.height} → ${echoed.width}×${echoed.height}); headers checked only, not pixel identity.`,
+          );
         }
       }
       this.deliveryWaiters.delete(block.tool_use_id);
       receipt.settle(true);
     }
+  }
+
+  private disclose(notice: string): void {
+    try {
+      if (this.onNotice) this.onNotice(notice);
+      else console.warn(notice);
+    } catch {
+      console.warn(notice);
+    }
+  }
+
+  private noteEchoWhileWaiting(message: any): void {
+    const content = message.message?.content;
+    const blocks = Array.isArray(content) ? content : [];
+    const toolResultIds = blocks
+      .filter((block: any) => block?.type === "tool_result")
+      .map((block: any) => String(block.tool_use_id ?? ""));
+    const confirms =
+      message.message?.role === "user" &&
+      !message.parent_tool_use_id &&
+      toolResultIds.some((id) => this.deliveryWaiters.has(id));
+    if (confirms) return;
+    this.ledger?.userFrameWhileUnconfirmed({
+      waitingFor: this.unconfirmedHandoffIds,
+      role: typeof message.message?.role === "string" ? message.message.role : null,
+      parentToolUseId: !!message.parent_tool_use_id,
+      contentKind: Array.isArray(content) ? "blocks" : typeof content,
+      blockTypes: blocks.map((block: any) => String(block?.type ?? "unknown")),
+      toolResultIds,
+      replayed: message.isReplay === true,
+    });
   }
 
   /** Confirm consumption, not just a successful stdin write. */
@@ -692,6 +695,8 @@ export class CliProcess implements HandoffTarget {
     toolUseId: string,
     result: HandoffResult,
   ): Promise<boolean> {
+    // A new delivery batch: an earlier batch's snapshot no longer applies.
+    if (!this.deliveryWaiters.size) this.unresolvedAtSettlement = [];
     const receipt = new Promise<boolean>((settle) =>
       this.deliveryWaiters.set(toolUseId, { result, settle }),
     );
@@ -714,6 +719,11 @@ export class CliProcess implements HandoffTarget {
       // shape is unambiguous, otherwise refuse rather than guess.
       const ids = [...this.awaiting, ...this.ready.keys()];
       if (ids.length !== 1) {
+        this.ledger?.handoffCallRefused(
+          null,
+          "untagged_ambiguous",
+          this.unconfirmedHandoffIds,
+        );
         call.respond(errorResult(UNMATCHED_CALL_MESSAGE));
         return;
       }
@@ -726,11 +736,19 @@ export class CliProcess implements HandoffTarget {
     // refused. It used to land in `pending`, where nothing would ever deliver
     // a result for it and the caller stayed blocked.
     if (!this.awaiting.has(id) && !this.ready.has(id)) {
+      // One known source: a tool the model called while an earlier
+      // result was still unconfirmed, so Pi had not yet seen its tool_use.
+      this.ledger?.handoffCallRefused(id, "unmatched", this.unconfirmedHandoffIds);
       call.respond(errorResult(UNMATCHED_CALL_MESSAGE));
       return;
     }
     const expected = this.awaitedNames.get(id);
     if (expected && call.name && call.name !== expected) {
+      this.ledger?.handoffCallRefused(
+        id,
+        "name_mismatch",
+        this.unconfirmedHandoffIds,
+      );
       call.respond(
         errorResult(
           `pi refused this tool call: tool_use ${id} asked for "${expected}", not "${call.name}"`,
@@ -761,6 +779,10 @@ export class CliProcess implements HandoffTarget {
     this.awaiting.clear();
     this.awaitedNames.clear();
     this.ready.clear();
+    // Keep the first failed settlement's ids: a later empty clear (close
+    // after retirement) must not erase them.
+    if (this.deliveryWaiters.size)
+      this.unresolvedAtSettlement = [...this.deliveryWaiters.keys()];
     for (const receipt of this.deliveryWaiters.values()) receipt.settle(false);
     this.deliveryWaiters.clear();
   }

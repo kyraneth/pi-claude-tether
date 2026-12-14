@@ -17,6 +17,8 @@ import {
 } from "./accounts.js";
 import {
   cliAuthStatus,
+  cliAuthLogout,
+  isCliLoginReady,
   installedCliVersion,
   resolveCliPath,
 } from "./process-manager.js";
@@ -26,7 +28,7 @@ import {
   compareCliVersions,
 } from "./context-policy.js";
 import { packageLedgerDir } from "./data-dir.js";
-import { accountAuth, type AccountUI } from "./account-login.js";
+import { confirmNativeLogin, type AccountUI } from "./account-login.js";
 
 export const ACCOUNT_ENTRY_TYPE = "pi-claude-tether.account";
 export const ACCOUNT_USAGE =
@@ -135,13 +137,18 @@ export async function accountsReport(
       ? `pending; needs /claude-accounts login ${name}`
       : status === undefined
         ? "login unknown (auth status parse failed)"
-        : status.loggedIn
-          ? `ready: ${status.email ?? "logged in"}${status.subscriptionType ? ` (${status.subscriptionType})` : ""}`
-          : "not logged in";
+        : !status.loggedIn
+          ? "not logged in"
+          : isCliLoginReady(status)
+            ? `ready: ${status.email ?? "logged in"}${status.subscriptionType ? ` (${status.subscriptionType})` : ""}`
+            : `login expiry passed or unreadable; use /claude-accounts login ${name}`;
     lines.push(
       `${name === selected ? "*" : " "} ${name}  ${auth}`,
       `  configDirectory: ${status?.configDirectory ?? dir}${status?.configDirectory ? " (CLI reported)" : " (requested; not reported by CLI)"}`,
     );
+    const expiry = Date.parse(status?.loginExpiresAt ?? "");
+    if (Number.isFinite(expiry))
+      lines.push(`  loginExpiresAt: ${new Date(expiry).toISOString()} (CLI reported)`);
     if (status?.authMethod)
       lines.push(
         `  authMethod: ${status.authMethod}${status.orgName ? `; org: ${status.orgName}` : ""}`,
@@ -291,7 +298,7 @@ export async function manageAccount(
   if (parsed.action === "login" && "all" in parsed) {
     for (const account of parseAccountSet()) {
       const status = await cliAuthStatus(accountConfigDir(account), signal);
-      if (!status?.loggedIn || isAccountPending(account))
+      if (!isCliLoginReady(status) || isAccountPending(account))
         await manageAccount(
           { action: "login", account },
           ui,
@@ -337,7 +344,7 @@ export async function manageAccount(
     )
       return;
     await beforeChange?.();
-    if (parsed.revoke) await accountAuth(dir, "logout", ui, {}, signal);
+    if (parsed.revoke) await cliAuthLogout(dir, signal);
     if (signal?.aborted) throw new Error("Account removal cancelled");
     if (parsed.purge) rmSync(dir, { recursive: true, force: true });
     const current = accountsForUpdate();
@@ -379,9 +386,8 @@ export async function manageAccount(
   }
   await beforeChange?.();
   const declaration = store.accounts.find((a) => a.name === name);
-  await accountAuth(
+  await confirmNativeLogin(
     dir,
-    "login",
     ui,
     parsed.action === "add"
       ? parsed
@@ -396,7 +402,7 @@ export async function manageAccount(
   if (signal?.aborted) throw new Error("Account authentication cancelled");
   if (!status?.loggedIn)
     throw new Error(
-      "CLI login completed but auth status did not verify loggedIn=true",
+      "Claude Code did not report this profile signed in. Complete sign-in in the terminal and retry.",
     );
   const current = accountsForUpdate();
   const verified = {
@@ -413,5 +419,7 @@ export async function manageAccount(
   if (index === -1) current.accounts.push(verified);
   else current.accounts[index] = verified;
   writeAccounts(current);
-  ui.notify(await accountsReport(signal, name), "info");
+  const identity = status.email ?? "signed in";
+  const plan = status.subscriptionType ? ` (${status.subscriptionType})` : "";
+  ui.notify(`Claude profile ${name}: ${identity}${plan}`, "info");
 }

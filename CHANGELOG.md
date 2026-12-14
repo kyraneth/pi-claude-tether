@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.4 — 2026-12-05
+
+- Claude sign-in now happens entirely in the official CLI in a separate terminal. Pi shows the profile-specific command and checks status afterwards; it never asks for or relays an authorization code.
+- When account failover is enabled, a definitive expired Claude login can move an untouched turn to a ready declared account. Pi names the expired profile and answering account once, with the sign-in command. No replay follows output or tool activity, and the saved default stays unchanged.
+- If Claude Code exits after a tool handoff, Pi stops without replaying the tool. A missing or inaccessible runtime directory is named as the cause and the error asks you to restart Pi. Confirmed and cancelled handoffs are reported separately, and genuine API errors remain retryable.
+- Correct 1-hour cache-write estimates after tool handoffs. The tether uses each request’s own streamed split, never the whole Claude Code turn’s result split. It prices known writes without a split at the 5-minute rate and flags them, along with missing totals and inconsistent tiers. Incomplete counters and their costs stay unknown.
+- Qualify Claude Code CLI `2.1.335` and raise the declared tested ceiling (`TESTED_CLI_MAX`) from `2.1.321` to `2.1.335`.
+- Accept verified middle-omitted long error receipts (`claude-error-middle-v1`) on the warm CLI process and disclose the clipped character count on screen without exposing error bodies. For a corrupted tool-result receipt after tool execution, retire the CLI and fail the current turn without automatic tool-enabled reimport — preserving Pi's authoritative history and telling the user on screen that the tool may already have taken effect and needs a deliberate next message to continue on a fresh Claude session.
+- Keep stub qualification harnesses isolated when `XDG_DATA_HOME` is set in the caller's environment, forward `CONTINUITY_STUB_VERSION` through `scripts/continuity-proof.py`, and pass explicit scratch `TMPDIR`/`XDG_RUNTIME_DIR` paths into `scripts/update-cli.sh`'s logged-out smoke while verifying its socket stays under scratch.
+- Keep incomplete Claude token counters unknown instead of zero-filling them, keep negative reconciliation remainders unknown with the disagreement flagged and preserved in `reconciliation`, and report Pi-catalog cost estimates under the shared `list-price-estimate` basis from pi-tether-core 0.1.3.
+
 ## 0.13.3
 
 - Sign in to Claude from Pi with `/claude-login`. It uses this session’s account unless you name another account. Pi shows the sign-in link and reports your email and plan when Claude Code confirms them. Press Escape to cancel.

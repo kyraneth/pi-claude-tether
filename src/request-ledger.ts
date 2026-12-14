@@ -233,6 +233,49 @@ export class RequestLedger {
     const resized = images.some(({ original, echoed }) => original.width !== echoed.width || original.height !== echoed.height);
     this.record(resized ? "tool_result_image_resized" : "tool_result_image_reencoded", { toolUseId, images, evidence: "header-dimensions-only" });
   }
+  /** A tools/call the process refused; ids only, never arguments. */
+  handoffCallRefused(
+    toolUseId: string | null,
+    reason: "unmatched" | "untagged_ambiguous" | "name_mismatch",
+    unconfirmed: string[] = [],
+  ): void {
+    this.record("handoff_call_refused", {
+      toolUseId,
+      reason,
+      unconfirmedToolUseIds: unconfirmed,
+    });
+  }
+  /** A user frame that did not echo a result still awaiting its receipt. */
+  userFrameWhileUnconfirmed(shape: {
+    waitingFor: string[];
+    role: string | null;
+    parentToolUseId: boolean;
+    contentKind: string;
+    blockTypes: string[];
+    toolResultIds: string[];
+    replayed: boolean;
+  }): void {
+    this.record("user_frame_while_unconfirmed", shape);
+  }
+  /**
+   * A turn ended with a delivered tool result the CLI never echoed.
+   * Records the held frames by kind (never bodies); the turn fails.
+   */
+  handoffUnconfirmed(details: {
+    unconfirmedToolUseIds: string[];
+    heldFrames: Record<string, number>;
+    heldToolUseIds: string[];
+    trigger: string;
+    processAlive: boolean;
+    stderrBytes: number;
+    runtimeDirRemoved: boolean;
+  }): void {
+    this.record("handoff_unconfirmed", details);
+  }
+  /** The private runtime directory was deleted while this process used it. */
+  runtimeDirRemoved(trigger: string): void {
+    this.record("runtime_dir_removed", { trigger });
+  }
   exit(code: number | null): void {
     this.flushDetached();
     this.record("process_exit", { exitCode: code });

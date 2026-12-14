@@ -11,11 +11,11 @@ export const MIN_CONTEXT_CLI_VERSION = "2.1.263";
  * when the full suite plus the stub e2es pass against the newer version
  * (see README "Claude Code CLI version policy").
  *
- * The declared ceiling is 2.1.321 (the first CLI offering Fable 5.2). Qualification includes installation,
+ * The declared ceiling is 2.1.335. Qualification includes installation,
  * version probing, a logged-out spawn-flags smoke, the full test suite,
  * and the stub continuity and failover e2es described in README.
  */
-export const TESTED_CLI_MAX = "2.1.321";
+export const TESTED_CLI_MAX = "2.1.335";
 
 /** Parse "2.1.283 (Claude Code)" to "2.1.283". Undefined when unparseable. */
 export function parseCliVersion(output: string): string | undefined {

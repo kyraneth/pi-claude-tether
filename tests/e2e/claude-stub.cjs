@@ -13,14 +13,18 @@
  * kills on the first result never sees "AGENT-REPORT".
  */
 const args = process.argv.slice(2);
+const expiredAuth = process.env.CLAUDE_STUB_EXPIRED_AUTH;
+const profile = (process.env.CLAUDE_CONFIG_DIR ?? "").split(require("node:path").sep).at(-2);
+const expiredLogin = "Failed to authenticate: this login reached its time limit and cannot be renewed";
 
 if (args.includes("--version")) {
   console.log("9.9.9 (Claude Code stub)");
   process.exit(0);
 }
 if (args[0] === "auth" && args[1] === "status") {
-  console.log(JSON.stringify({ loggedIn: true, method: "stub" }));
-  process.exit(0);
+  const loggedIn = !(expiredAuth === "unready" && profile === "a");
+  console.log(JSON.stringify({ loggedIn, method: "stub" }));
+  process.exit(loggedIn ? 0 : 1);
 }
 
 let stdoutBatch;
@@ -28,6 +32,11 @@ const emit = (obj) => {
   const row = JSON.stringify(obj) + "\n";
   if (stdoutBatch) stdoutBatch.push(row);
   else process.stdout.write(row);
+};
+const rejectExpiredLogin = () => {
+  emit({ type: "assistant", parent_tool_use_id: null, error: "authentication_failed",
+    message: { content: [{ type: "text", text: expiredLogin }] } });
+  emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [expiredLogin] });
 };
 
 // The e2e asserts which thinking flags pi's level turned into.
@@ -294,7 +303,12 @@ const startSteer = () => {
       parent_tool_use_id: null,
     });
     steerTrace("tool_result");
-    answerSteer();
+    if (expiredAuth === "after-tool") rejectExpiredLogin();
+    else if (expiredAuth === "ready-tool") {
+      steerAnswered = true;
+      cycle("PORT-TOOL-OK");
+      emit({ type: "result", subtype: "success", is_error: false });
+    } else answerSteer();
   });
 };
 
@@ -329,7 +343,18 @@ process.stdin.on("data", (chunk) => {
       continue;
     }
     if (msg.type !== "user") continue;
-    if (line.includes("FIXTURE-START")) startSteer();
+    if (!responded && expiredAuth) {
+      require("node:fs").appendFileSync(process.env.CLAUDE_STUB_EXPIRED_TRACE, profile + "\n");
+      if (profile !== "b") {
+        if (expiredAuth === "ready-tool") startSteer();
+        else respond();
+      }
+      else if (expiredAuth === "after-tool") startSteer();
+      else {
+        responded = true;
+        rejectExpiredLogin();
+      }
+    } else if (line.includes("FIXTURE-START")) startSteer();
     else if (steerMode) {
       if (line.includes("FIXTURE-STEER")) {
         if (!steerInterrupted)

@@ -55,10 +55,10 @@ def package_state_leaf(source: Path) -> str:
     return "pi-claude-tether" if _source_package_name(source) == "pi-claude-tether" else "pi-claude-cli"
 
 
-def package_data_dir(source: Path, home: Path) -> Path:
+def package_data_dir(source: Path, home: Path, xdg_data_home: str | Path | None = None) -> Path:
     """Package-derived data dir (mirrors src/data-dir.ts, no export edit)."""
     if _source_package_name(source) == "pi-claude-tether":
-        base = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local/share"))
+        base = Path(xdg_data_home) if xdg_data_home else Path(os.environ.get("XDG_DATA_HOME") or (home / ".local/share"))
         return base / "pi-claude-tether"
     return home / ".local/share/pi-claude-cli"
 
@@ -1078,10 +1078,12 @@ async def run(args):
         else:
             stub = args.stub_cli.resolve()
         env["CONTINUITY_STUB_LOG"] = str(output / "stub-events.jsonl")
+        if os.environ.get("CONTINUITY_STUB_VERSION"):
+            env["CONTINUITY_STUB_VERSION"] = os.environ["CONTINUITY_STUB_VERSION"]
         if not stub.is_file() or not os.access(stub, os.X_OK):
             raise RuntimeError("--stub-cli must name an executable compatible fixture")
         home = output / "home"
-        private = package_data_dir(source, home) / "cli/node_modules/.bin"
+        private = package_data_dir(source, home, xdg_data_home=env["XDG_DATA_HOME"]) / "cli/node_modules/.bin"
         private.mkdir(parents=True, mode=0o700)
         (private / "claude").symlink_to(stub)
         env.update(HOME=str(home), PATH=str(private) + os.pathsep + env.get("PATH", ""))
@@ -1218,7 +1220,12 @@ async def run(args):
                      ', then reply exactly BASELINE-OK.')
         await rpc.settled(cursor)
         await rpc.fixture("tool_return", "plain", cursor, True)
-        scenario["marker"] = await check_marker(cursor, "BASELINE-OK")
+        if args.seed_receipt_mismatch:
+            scenario["marker"] = await check_error_marker(cursor, "unverified tool-result receipt")
+            if "may already have taken effect" not in scenario["marker"] or "without automatic reimport" not in scenario["marker"]:
+                raise RuntimeError(f"Seeded receipt failure did not explain side-effect / no-reimport plainly: {scenario['marker']!r}")
+        else:
+            scenario["marker"] = await check_marker(cursor, "BASELINE-OK")
         await finish(scenario)
 
         if args.scenario in ("all", "abort"):
@@ -1389,6 +1396,15 @@ async def run(args):
             mismatches = [row for row in retired if row.get("type") == "retire" and row.get("reasons") == ["handoff_receipt_mismatch"]]
             if len(seeds) != 1 or len(mismatches) != 1 or seeds[0]["pid"] != mismatches[0]["pid"]:
                 qualification_failures.append("Seed did not cross exactly one real strict receipt retirement")
+            tool_disk_rows = [json.loads(line) for line in (output / "tool-events.jsonl").read_text().splitlines()]
+            plain_runs = [row for row in tool_disk_rows if row.get("type") == "tool_running" and row.get("mode") == "plain"]
+            if len(plain_runs) != 1:
+                qualification_failures.append(f"Expected exactly 1 disk execution of plain tool on seeded corrupt receipt, observed {len(plain_runs)}")
+            by_name = {s["name"]: s for s in measurements["scenarios"]}
+            if by_name.get("baseline-tool", {}).get("cliStarts") != 1:
+                qualification_failures.append("baseline-tool must not spawn a replacement CLI on corrupt receipt")
+            if any(row.get("type") == "process_spawn" and "forceFullReplay" in (row.get("spawnCause") or []) for row in retired):
+                qualification_failures.append("Corrupt receipt must not trigger forceFullReplay")
             starts = [row for row in cli_rows if row.get("type") == "cli_spawn" and not row.get("probe")]
             if len(starts) == 2:
                 old_exit = [row for row in cli_rows if row.get("pid") == starts[0]["pid"] and row.get("type") in ("cli_exit", "cli_close")]
@@ -1439,7 +1455,7 @@ def main():
     parser.add_argument("--receipt-shape", choices=("synthetic-error", "error-outer-whitespace", "synthetic-read", "image-derivative", "multi-text-error", "long-error"), help="Synthetic failed-bash error, large read, image derivative, or multi-text error shape (generated fixture; src/tests unchanged)")
     parser.add_argument("--expected-cli-version", help="Exact physical CLI version required by this qualification")
     parser.add_argument("--parallel-handoff", action="store_true", help="Request two results in the same native handoff")
-    parser.add_argument("--seed-receipt-mismatch", action="store_true", help="Rewrite one synthetic stdout receipt to prove transparent retirement/replay")
+    parser.add_argument("--seed-receipt-mismatch", action="store_true", help="Rewrite one synthetic stdout receipt to prove terminal failure without automatic reimport")
     parser.add_argument("--scenario", choices=("all", "abort", "steer", "transient", "receipt"), default="all", help="Independent continuity scenario; baseline-tool and warm-followup are always included")
     parser.add_argument("--transient-retry", action="store_true", help="Stub-only: synthesize one timeout then require native Pi retry with a fresh CLI and the original request")
     parser.add_argument("--refresh-retry", action="store_true", help="Stub-only: synthesize pre-model refresh contention and require native Pi retry")

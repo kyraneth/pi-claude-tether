@@ -1,6 +1,5 @@
 import type {
   ClaudeApiEvent,
-  ClaudeModelUsage,
   ClaudeResultMessage,
   ClaudeUsage,
   TrackedContentBlock,
@@ -19,6 +18,7 @@ import {
   translateClaudeArgsToPi,
   isHandoffClaudeTool,
 } from "./tool-mapping.js";
+import { addUsage, count, modelSnapshot, usageCounts, type UsageCounts } from "./transport-usage.js";
 
 /**
  * Extended tracking for tool_use content blocks during streaming.
@@ -46,6 +46,52 @@ type TrackedBlock = TrackedContentBlock | TrackedToolBlock;
  * the appropriate pi events to the stream.
  * getOutput returns the accumulated AssistantMessage.
  */
+/**
+ * How much of an answer's cache writes have a known 1h/5m split. `long` is
+ * undefined when no request reported an attributable split; an observed zero stays zero.
+ */
+export interface CacheWriteSplit {
+  long: number | undefined;
+  /** Writes of requests that reported both a split and their own total. */
+  covered: number;
+  /** Requests that reported a split without their own write total. */
+  splitWithoutTotal: number;
+  /** Their reported long writes: kept as evidence, never priced. */
+  unattributedLong: number;
+  /** Requests whose 1h + 5m tiers disagree with their own write total. */
+  tierConflicts: number;
+  /** Long writes reported beyond the request's own total (bounded away). */
+  longBeyondWrites: number;
+}
+
+export const CACHE_WRITE_1H_COVERAGE = "pi-claude-tether.cache_write_1h_coverage";
+
+export function addCacheWriteSplit(
+  a: CacheWriteSplit,
+  b: CacheWriteSplit,
+): CacheWriteSplit {
+  return {
+    long:
+      a.long === undefined && b.long === undefined
+        ? undefined
+        : (a.long ?? 0) + (b.long ?? 0),
+    covered: a.covered + b.covered,
+    splitWithoutTotal: a.splitWithoutTotal + b.splitWithoutTotal,
+    unattributedLong: a.unattributedLong + b.unattributedLong,
+    tierConflicts: a.tierConflicts + b.tierConflicts,
+    longBeyondWrites: a.longBeyondWrites + b.longBeyondWrites,
+  };
+}
+
+export const NO_CACHE_WRITE_SPLIT: CacheWriteSplit = {
+  long: undefined,
+  covered: 0,
+  splitWithoutTotal: 0,
+  unattributedLong: 0,
+  tierConflicts: 0,
+  longBeyondWrites: 0,
+};
+
 export interface EventBridge {
   handleEvent(event: ClaudeApiEvent): void;
   /**
@@ -58,9 +104,22 @@ export interface EventBridge {
    * any stream pathology kept it out of the bridged content.
    */
   applyResult(result: ClaudeResultMessage): void;
+  /** This attempt's 1h attribution, for carrying across account failover. */
+  cacheWriteSplit(): CacheWriteSplit;
+  /** Add a replayed attempt's (account failover) 1h attribution once. */
+  carryCacheWriteSplit(split: CacheWriteSplit): void;
   /** Publish only the answer safety net, after the provider accepts the result. */
   applyResultText(answer: string | undefined): void;
   getOutput(): AssistantMessage;
+  getUsage(): UsageCounts | undefined;
+  hasObservedSpend(): boolean;
+  getContextTokens(): number | undefined;
+  /**
+   * Drop stream-observed counters whose reconciliation forbids attribution
+   * (a negative remainder): the record must stay unknown for them instead
+   * of keeping the observed value. Raw evidence stays with the provider.
+   */
+  voidUsage(keys: (keyof UsageCounts)[]): void;
 }
 
 /**
@@ -136,14 +195,86 @@ export function createEventBridge(
   // reset every cycle, so blocks are matched per-cycle; usage is summed
   // across cycles (each message_delta carries that cycle's final numbers).
   let cycle = -1;
-  const cumulativeUsage: Required<Omit<ClaudeUsage, "cache_creation">> = {
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_read_input_tokens: 0,
-    cache_creation_input_tokens: 0,
-  };
-  let cycleUsage: ClaudeUsage = {};
-  let cumulativeCacheWrite1h: number | undefined;
+  let cumulativeUsage: UsageCounts | undefined;
+  let cycleUsage: ClaudeUsage | undefined;
+  let observedSpend = false;
+  /**
+   * 1h cache writes come only from each request's own streamed usage, never
+   * from a result envelope: its split covers the whole CLI turn, which can
+   * span several Pi calls or end in a different turn after a steer.
+   * Each cycle's share is bounded by that cycle's writes. `carried` holds a
+   * replayed attempt's share (account failover).
+   */
+  let banked: CacheWriteSplit = NO_CACHE_WRITE_SPLIT;
+  let carried: CacheWriteSplit = NO_CACHE_WRITE_SPLIT;
+  let coverageTimestamp: number | undefined;
+  /**
+   * The current request's own split, bounded by its own writes. A split
+   * without its own write total attributes nothing (it never borrows another
+   * request's writes) and is flagged instead.
+   */
+  function cycleSplit(): CacheWriteSplit {
+    const long = count(cycleUsage?.cache_creation?.ephemeral_1h_input_tokens);
+    if (long === undefined) return NO_CACHE_WRITE_SPLIT;
+    const writes = count(cycleUsage?.cache_creation_input_tokens);
+    if (writes == null)
+      return {
+        ...NO_CACHE_WRITE_SPLIT,
+        splitWithoutTotal: 1,
+        unattributedLong: long,
+      };
+    const short = count(cycleUsage?.cache_creation?.ephemeral_5m_input_tokens);
+    return {
+      ...NO_CACHE_WRITE_SPLIT,
+      long: Math.min(long, writes),
+      covered: writes,
+      tierConflicts: short != null && short + long !== writes ? 1 : 0,
+      longBeyondWrites: Math.max(0, long - writes),
+    };
+  }
+  function bankCycle1h(): void {
+    banked = addCacheWriteSplit(banked, cycleSplit());
+  }
+  function currentSplit(): CacheWriteSplit {
+    return addCacheWriteSplit(addCacheWriteSplit(banked, carried), cycleSplit());
+  }
+  /**
+   * Flag, per answer, writes without a known split: Pi prices them at the
+   * 5-minute rate. Raw request and result splits stay in the request ledger.
+   */
+  function publishCoverage(split: CacheWriteSplit, writes: number | undefined): void {
+    const unclassified = writes === undefined ? null : Math.max(0, writes - split.covered);
+    const rest = (output.diagnostics ?? []).filter(
+      (d) => d.type !== CACHE_WRITE_1H_COVERAGE,
+    );
+    if (
+      (unclassified !== null && unclassified > 0) ||
+      (writes === undefined && split.covered > 0) ||
+      split.splitWithoutTotal ||
+      split.tierConflicts ||
+      split.longBeyondWrites
+    ) {
+      coverageTimestamp ??= Date.now();
+      rest.push({
+        type: CACHE_WRITE_1H_COVERAGE,
+        timestamp: coverageTimestamp,
+        details: {
+          cacheWrite: writes ?? null,
+          knownLongWrites: output.usage.cacheWrite1h ?? split.long ?? 0,
+          coveredWrites: writes === undefined ? split.covered : Math.min(split.covered, writes),
+          unclassifiedWrites: unclassified,
+          splitWithoutWriteTotal: split.splitWithoutTotal,
+          unattributedLongWrites: split.unattributedLong,
+          tierConflicts: split.tierConflicts,
+          longBeyondWrites: split.longBeyondWrites,
+          assumption:
+            "unclassified writes are priced at the 5-minute rate; per-request and result splits are in the request ledger",
+        },
+      });
+    }
+    if (rest.length) output.diagnostics = rest;
+    else delete output.diagnostics;
+  }
   /**
    * Context size of the most recent cycle — what the model actually saw on
    * its last call, which is NOT the episode's summed usage.
@@ -158,78 +289,55 @@ export function createEventBridge(
    * So the four component figures stay cumulative — they are what gets
    * billed — and `totalTokens` carries the last cycle's context instead.
    */
-  let lastCycleContext = 0;
-  /**
-   * Fold per-model spend into one `ClaudeUsage`.
-   *
-   * Every entry counts, including models the session did not pick: a
-   * sub-agent may run a different model, and the auto-titler always does.
-   * Returns undefined when the CLI sent no `modelUsage` (older versions), so
-   * the caller can fall back to the main-agent-only `usage`.
-   *
-   * The folded tokens are priced at the SESSION's model rates by
-   * `calculateCost`. That is exact for sub-agents, which inherit the session
-   * model, and slightly off for a cheaper helper model — a known skew worth
-   * far less than the tokens it stops hiding.
-   */
-  function sumModelUsage(
-    modelUsage: Record<string, ClaudeModelUsage> | undefined,
-  ): ClaudeUsage | undefined {
-    if (!modelUsage) return undefined;
-    const entries = Object.values(modelUsage);
-    if (entries.length === 0) return undefined;
-    const total = {
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_input_tokens: 0,
-      cache_creation_input_tokens: 0,
-    };
-    for (const entry of entries) {
-      total.input_tokens += entry.inputTokens ?? 0;
-      total.output_tokens += entry.outputTokens ?? 0;
-      total.cache_read_input_tokens += entry.cacheReadInputTokens ?? 0;
-      total.cache_creation_input_tokens += entry.cacheCreationInputTokens ?? 0;
-    }
-    return total;
+  let lastCycleContext: number | undefined;
+
+  function getUsage(): UsageCounts | undefined {
+    // Undefined means no observed contribution. An active cycle with no
+    // counters is a different state and makes its cumulative split unknown.
+    return cycleUsage === undefined ? cumulativeUsage : addUsage(cumulativeUsage, usageCounts(cycleUsage));
   }
 
-  /** Prompt size of one cycle: everything the model read, excluding output. */
-  function contextOf(usage: ClaudeUsage): number {
-    return (
-      (usage.input_tokens ?? 0) +
-      (usage.cache_read_input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0)
-    );
+  function voidUsage(keys: (keyof UsageCounts)[]): void {
+    let dropped = false;
+    for (const key of keys) {
+      if (cumulativeUsage && key in cumulativeUsage) {
+        delete cumulativeUsage[key];
+        dropped = true;
+      }
+      if (cycleUsage && key in cycleUsage) {
+        delete cycleUsage[key];
+        dropped = true;
+      }
+    }
+    if (dropped) recomputeUsage();
   }
 
   function recomputeUsage(): void {
-    output.usage.input =
-      cumulativeUsage.input_tokens + (cycleUsage.input_tokens ?? 0);
-    output.usage.output =
-      cumulativeUsage.output_tokens + (cycleUsage.output_tokens ?? 0);
-    output.usage.cacheRead =
-      cumulativeUsage.cache_read_input_tokens +
-      (cycleUsage.cache_read_input_tokens ?? 0);
-    output.usage.cacheWrite =
-      cumulativeUsage.cache_creation_input_tokens +
-      (cycleUsage.cache_creation_input_tokens ?? 0);
-    const cycleCacheWrite1h =
-      cycleUsage.cache_creation?.ephemeral_1h_input_tokens;
-    if (cumulativeCacheWrite1h !== undefined || cycleCacheWrite1h !== undefined)
-      output.usage.cacheWrite1h =
-        (cumulativeCacheWrite1h ?? 0) + (cycleCacheWrite1h ?? 0);
-    // Latch the newest cycle we have numbers for. `applyResult` clears
-    // cycleUsage, so a zero here means "no fresher figure", never "empty
-    // context" — the last latched value must survive.
-    const cycleContext = contextOf(cycleUsage);
-    if (cycleContext > 0) lastCycleContext = cycleContext;
-    output.usage.totalTokens =
-      lastCycleContext > 0
-        ? lastCycleContext
-        : output.usage.input +
-          output.usage.output +
-          output.usage.cacheRead +
-          output.usage.cacheWrite;
+    const counts = getUsage() ?? {};
+    // Observed spend is not necessarily a complete subtotal. A later
+    // incomplete cycle must not make an already active episode look empty.
+    observedSpend ||= Object.values(counts).some(n => n > 0) ||
+      Object.values(usageCounts(cycleUsage)).some(n => n > 0);
+    output.usage.input = counts.input_tokens ?? 0;
+    output.usage.output = counts.output_tokens ?? 0;
+    output.usage.cacheRead = counts.cache_read_input_tokens ?? 0;
+    output.usage.cacheWrite = counts.cache_creation_input_tokens ?? 0;
+    const split = currentSplit();
+    const writes = counts.cache_creation_input_tokens;
+    if (split.long !== undefined && writes !== undefined)
+      output.usage.cacheWrite1h = Math.min(split.long, writes);
+    else delete output.usage.cacheWrite1h;
+    publishCoverage(split, writes);
+    // Applying a terminal result clears the cycle snapshot, but must not
+    // overwrite context with an aggregate from several API calls.
+    const prompt = [cycleUsage?.input_tokens, cycleUsage?.cache_read_input_tokens,
+      cycleUsage?.cache_creation_input_tokens].map(count);
+    if (prompt.some((n) => n !== undefined)) {
+      lastCycleContext = count(prompt.reduce<number>((total, n) => total + (n ?? 0), 0));
+    }
+    output.usage.totalTokens = lastCycleContext ?? (
+      output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite
+    );
     calculateCost(model, output.usage);
   }
 
@@ -272,16 +380,11 @@ export function createEventBridge(
     switch (event.type) {
       case "message_start":
         // New cycle: bank the finished cycle's usage before resetting.
-        cumulativeUsage.input_tokens += cycleUsage.input_tokens ?? 0;
-        cumulativeUsage.output_tokens += cycleUsage.output_tokens ?? 0;
-        cumulativeUsage.cache_read_input_tokens +=
-          cycleUsage.cache_read_input_tokens ?? 0;
-        cumulativeUsage.cache_creation_input_tokens +=
-          cycleUsage.cache_creation_input_tokens ?? 0;
-        cumulativeCacheWrite1h = output.usage.cacheWrite1h;
-        cycleUsage = {};
+        cumulativeUsage = getUsage();
+        bankCycle1h();
+        cycleUsage = { ...event.message?.usage };
         cycle++;
-        handleMessageStart(event);
+        recomputeUsage();
         break;
       case "content_block_start":
         handleContentBlockStart(event);
@@ -299,14 +402,6 @@ export function createEventBridge(
         handleMessageStop();
         break;
       // Unknown event types are silently ignored
-    }
-  }
-
-  function handleMessageStart(event: ClaudeApiEvent): void {
-    const usage = event.message?.usage;
-    if (usage) {
-      cycleUsage = { ...usage };
-      recomputeUsage();
     }
   }
 
@@ -574,6 +669,7 @@ export function createEventBridge(
 
     const usage = event.usage;
     if (usage) {
+      cycleUsage ??= {};
       // message_delta carries the cycle's final numbers — overwrite within
       // the cycle, never across cycles (those are banked at message_start).
       if (usage.input_tokens != null)
@@ -585,10 +681,17 @@ export function createEventBridge(
       if (usage.cache_creation_input_tokens != null)
         cycleUsage.cache_creation_input_tokens =
           usage.cache_creation_input_tokens;
-      if (usage.cache_creation?.ephemeral_1h_input_tokens != null)
+      // Each tier is merged on its own: a correction may carry either.
+      const tiers = usage.cache_creation;
+      if (tiers?.ephemeral_1h_input_tokens != null)
         cycleUsage.cache_creation = {
           ...cycleUsage.cache_creation,
-          ...usage.cache_creation,
+          ephemeral_1h_input_tokens: tiers.ephemeral_1h_input_tokens,
+        };
+      if (tiers?.ephemeral_5m_input_tokens != null)
+        cycleUsage.cache_creation = {
+          ...cycleUsage.cache_creation,
+          ephemeral_5m_input_tokens: tiers.ephemeral_5m_input_tokens,
         };
       recomputeUsage();
     }
@@ -606,25 +709,10 @@ export function createEventBridge(
     // — often the majority — were simply missing from what the host billed.
     // Same for helper models like the haiku auto-titler.
     //
-    const totals = sumModelUsage(result.modelUsage) ?? result.usage;
-    if (totals) {
-      cumulativeUsage.input_tokens =
-        totals.input_tokens ?? cumulativeUsage.input_tokens;
-      cumulativeUsage.output_tokens =
-        totals.output_tokens ?? cumulativeUsage.output_tokens;
-      cumulativeUsage.cache_read_input_tokens =
-        totals.cache_read_input_tokens ??
-        cumulativeUsage.cache_read_input_tokens;
-      cumulativeUsage.cache_creation_input_tokens =
-        totals.cache_creation_input_tokens ??
-        cumulativeUsage.cache_creation_input_tokens;
-      const reported1h =
-        result.usage?.cache_creation?.ephemeral_1h_input_tokens;
-      cumulativeCacheWrite1h =
-        reported1h == null
-          ? output.usage.cacheWrite1h
-          : Math.max(output.usage.cacheWrite1h ?? 0, reported1h);
-      cycleUsage = {};
+    if (result.usage || result.modelUsage) {
+      cumulativeUsage = { ...getUsage(), ...usageCounts(result.usage), ...modelSnapshot(result.modelUsage).complete };
+      bankCycle1h();
+      cycleUsage = undefined;
       recomputeUsage();
     }
 
@@ -646,11 +734,22 @@ export function createEventBridge(
     }
   }
 
+  function carryCacheWriteSplit(split: CacheWriteSplit): void {
+    carried = addCacheWriteSplit(carried, split);
+    recomputeUsage();
+  }
+
   return {
     handleEvent,
+    cacheWriteSplit: currentSplit,
+    carryCacheWriteSplit,
     appendMarker: appendTextBlock,
     applyResult,
     applyResultText,
     getOutput: () => output,
+    getUsage,
+    hasObservedSpend: () => observedSpend,
+    getContextTokens: () => lastCycleContext,
+    voidUsage,
   };
 }
