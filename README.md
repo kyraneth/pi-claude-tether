@@ -1,10 +1,18 @@
 # pi-claude-tether
 
-Use your Claude subscription in [Pi](https://pi.dev) through Anthropic’s official Claude Code CLI. You can switch to Claude without leaving your Pi conversation, giving up your tools or setting up an API key.
+Use your Claude subscription in [Pi](https://pi.dev) through the official Claude Code CLI; Pi runs your tools and keeps your history, with Pi's system prompt preserved, plus the client's own guidance and tether instructions.
 
 ## How it works
 
-The tether starts Claude Code with Pi’s system prompt and disables Claude Code’s built-in tools. Claude can request only the tools active in Pi. Pi checks the arguments, runs each tool, saves the result and sends it back.
+- **Client:** Uses the official Claude Code CLI.
+- **Access:** Uses your Claude subscription.
+- **System prompt:** Preserves Pi's system prompt text byte for byte.
+- **Client guidance:** The client adds its own instructions or context.
+- **Tether note:** The tether adds its own instructions to the system prompt.
+- **Tools:** Pi runs your tools.
+- **History:** Pi keeps your conversation history.
+
+The tether gives Claude Code Pi’s original system prompt and a separate tool-routing note. Claude Code still adds its own SDK preamble and environment context. The tether disables Claude Code’s built-in tools; Claude can request only the tools active in Pi. Pi checks the arguments, saves each result and sends it back.
 
 ```mermaid
 flowchart LR
@@ -106,7 +114,7 @@ This independent extension isn’t an Anthropic product. Check your plan’s ter
 
 ## Versions
 
-**0.13.4** moves sign-in to a second terminal and can switch profiles when a login expires. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
+**0.13.5** updates the description to match how the connector handles Pi’s prompt, tools and history. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
 
 Part of the Pi tether family:
 

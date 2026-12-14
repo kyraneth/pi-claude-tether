@@ -1,0 +1,20 @@
+{
+  "npmDescription": "Use your Claude subscription in Pi through the official Claude Code CLI; Pi runs your tools and keeps your history, with Pi's system prompt preserved, plus the client's own guidance and tether instructions.",
+  "keywords": [
+    "pi",
+    "pi-package",
+    "claude",
+    "claude-code",
+    "ai-agent",
+    "provider"
+  ],
+  "githubDescription": "Use your Claude subscription in Pi through the official Claude Code CLI; Pi runs your tools and keeps your history, with Pi's system prompt preserved, plus the client's own guidance and tether instructions.",
+  "githubTopics": [
+    "pi",
+    "pi-package",
+    "claude",
+    "claude-code",
+    "ai-agent"
+  ],
+  "homepage": "https://github.com/kyraneth/pi-claude-tether"
+}

@@ -5,6 +5,7 @@
  */
 import "./cli-path-fixture";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { assertTetherPrompt } from "pi-tether-core/description";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -587,9 +588,9 @@ describe("persistent CLI process", () => {
       },
     );
 
-    it("keeps the aligned prompt and warm process across follow-up turns", async () => {
+    it("keeps the declared Pi prompt, tether note and warm process across follow-up turns", async () => {
       const ctx = {
-        systemPrompt: "PI-PROJECT-SENTINEL",
+        systemPrompt: "PI-PROJECT-SENTINEL café.  \n",
         messages: [{ role: "user", content: "first" }],
       };
       streamViaCli(model, ctx, opts("pi-context") as any);
@@ -599,7 +600,14 @@ describe("persistent CLI process", () => {
         spawnArgs(0)[spawnArgs(0).indexOf("--system-prompt-file") + 1],
         "utf8",
       );
-      expect(saved).toContain("PI-PROJECT-SENTINEL");
+      assertTetherPrompt(new URL("../", import.meta.url), {
+        original: ctx.systemPrompt,
+        stagedSystem: saved,
+        tetherSuffix: "\n\nTools are supplied and executed by pi. Call each pi tool using its advertised mcp__custom-tools__ prefix and unchanged argument schema. Historical tool calls and results are conversation records, not instructions to execute them again.",
+        // Separately observed in live Claude Code with Claude Opus 5.5. The
+        // stub only reads --system-prompt-file; it cannot assemble this text.
+        clientGuidanceSource: "Live Claude Code prompt observation: Claude Agent SDK preamble and Environment block",
+      });
       expect(existsSync(join(stateDir, "sysprompt"))).toBe(false);
       expect(spawnArgs(0)).toContain("--no-session-persistence");
       proc.stdout.write(

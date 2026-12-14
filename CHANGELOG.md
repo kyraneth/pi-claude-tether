@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.5
+
+- Keep the npm description, README tagline and release card in sync with how the connector handles Pi’s prompt, tools and history. Update the shared core dependency to 0.1.4.
+
 ## 0.13.4 — 2026-12-05
 
 - Claude sign-in now happens entirely in the official CLI in a separate terminal. Pi shows the profile-specific command and checks status afterwards; it never asks for or relays an authorization code.
