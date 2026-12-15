@@ -42,6 +42,7 @@ import { packageDataDir, packageLeaf } from "./data-dir.js";
 import { addStartupNotice } from "./startup-notices.js";
 import { RequestLedger } from "./request-ledger.js";
 import { stateDir } from "./session-map.js";
+import { validResetsAt } from "./rate-limit.js";
 
 export interface AccountDeclaration {
   name: string;
@@ -386,12 +387,15 @@ export function isAccountExhausted(
     return false;
   }
   const resetsAt = (parsed as { resetsAt?: unknown } | null)?.resetsAt;
-  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt)) return false;
-  return nowSeconds < resetsAt;
+  // An unreadable stored reset (an older build could write one) is no mark.
+  const valid = validResetsAt(resetsAt);
+  return valid !== undefined && nowSeconds < valid;
 }
 
 /** Record the CLI-reported resetsAt for an account. Best effort, never throws. */
 export function markAccountExhausted(name: string, resetsAt: number): void {
+  // An unreadable reset (non-finite or past any real date) marks nothing.
+  if (validResetsAt(resetsAt) === undefined) return;
   try {
     mkdirSync(stateDir(), { recursive: true });
     const body = JSON.stringify({
@@ -418,7 +422,7 @@ export function accountResetTimes(
         readFileSync(exhaustionPath(account), "utf-8"),
       ) as unknown;
       const value = (parsed as { resetsAt?: unknown } | null)?.resetsAt;
-      if (typeof value === "number" && Number.isFinite(value)) resetsAt = value;
+      resetsAt = validResetsAt(value) ?? null;
     } catch {
       /* missing or corrupt means unknown, not zero */
     }

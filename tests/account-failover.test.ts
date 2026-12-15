@@ -64,6 +64,7 @@ vi.mock("@earendil-works/pi-ai/providers/all", () => ({
 }));
 
 import spawn, { spawn as spawnProbe } from "cross-spawn";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import { streamViaCli } from "../src/provider";
 import { resetCliProcessesForTests } from "../src/cli-process";
 import { flushRequestLedger, RequestLedger } from "../src/request-ledger";
@@ -71,6 +72,7 @@ import { packageLeaf } from "../src/data-dir";
 import {
   accountConfigDir,
   accountsPath,
+  isAccountExhausted,
   markAccountExhausted,
   writeAccounts,
 } from "../src/accounts";
@@ -380,10 +382,13 @@ describe("non-renewable login rejection", () => {
         resultError(secondError === "quota" ? WEEKLY_LIMIT_TEXT : expired),
       );
       expect(onNotice).not.toHaveBeenCalled();
-      expect(statusDirs).toEqual([
-        accountConfigDir("b"),
-        accountConfigDir("a"),
-      ]);
+      // Only a login move asks the next account's login status; b's quota
+      // move goes to a without one.
+      expect(statusDirs).toEqual(
+        secondError === "quota"
+          ? [accountConfigDir("b")]
+          : [accountConfigDir("b"), accountConfigDir("a")],
+      );
       await textAnswer(childProcs()[2], "A-ANSWER");
       expect(onNotice).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining("this turn switched to a"),
@@ -568,6 +573,7 @@ describe("multi-account failover inside the provider", () => {
     const error = events.find((e) => e.type === "error");
     expect(error).toBeDefined();
     expect(error.error.errorMessage).toContain("weekly limit");
+    expect(error.error.errorMessage).not.toContain("Account failover did not apply");
     expect(events.some((e) => e.type === "done")).toBe(false);
   });
 
@@ -662,6 +668,40 @@ describe("multi-account failover inside the provider", () => {
     const error = events.find((e) => e.type === "error");
     expect(error).toBeDefined();
     expect(error.error.errorMessage).toContain("weekly limit");
+    // The error says why the turn stayed, and the exhausted account is
+    // recorded so the next turn starts on the next ready one.
+    expect(error.error.errorMessage).toContain(
+      // A tool block streamed but no result was supplied: no claim about Pi history.
+      'Account failover did not apply: Claude Code had already started a tool call, so this turn was not moved. The next turn starts on account b. Send "continue" to resume.',
+    );
+    expect(isRetryableAssistantError(error.error)).toBe(false);
+    expect(isAccountExhausted("default")).toBe(true);
+    streamViaCli(model, { messages: [{ role: "user", content: "again" }] }, {
+      onResponse: (async () => {}) as any,
+    } as any);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(childProcs()).toHaveLength(2);
+    expect(spawnEnv(1).CLAUDE_CONFIG_DIR).toBe(accountConfigDir("b"));
+  });
+
+  it("names a missing reset time and no ready account when failover cannot apply", async () => {
+    vi.stubEnv("PI_CLAUDE_TETHER_FAILOVER", "1");
+    markAccountExhausted("b", FUTURE_RESETSAT);
+    streamViaCli(model, { messages: [{ role: "user", content: "hello" }] }, {
+      onResponse: (async () => {}) as any,
+    } as any);
+    await vi.advanceTimersByTimeAsync(0);
+    const first = childProcs()[0];
+    await initProc(first);
+    await writeLine(first, rejectedEvent(undefined as any));
+    await writeLine(first, resultError(WEEKLY_LIMIT_TEXT));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(childProcs()).toHaveLength(1);
+    const error = streamEvents().find((e) => e.type === "error");
+    expect(error.error.errorMessage).toContain(
+      "Account failover did not apply: the CLI reported no reset time. The next turn starts on account default.",
+    );
+    expect(isAccountExhausted("default")).toBe(false);
   });
 
   it("carries the rejected result's usage-only spend into the replay", async () => {

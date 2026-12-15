@@ -107,3 +107,33 @@ export function rateLimitHeaders(
   }
   return headers;
 }
+
+/** A reset time only when it is a finite epoch second that names a real date. */
+export function validResetsAt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Number.isFinite(new Date(value * 1000).getTime()) ? value : undefined;
+}
+
+/** ISO text for a stored reset, never throwing on an unreadable one. */
+export function resetText(resetsAt: number | null | undefined): string {
+  const valid = validResetsAt(resetsAt);
+  return valid === undefined ? "reset unknown" : new Date(valid * 1000).toISOString();
+}
+
+/** What a `rejected` rate-limit event says, through one validating projection. */
+export type RateLimitRejection = {
+  resetsAt?: number;
+  rateLimitType?: string;
+  overageDisabledReason?: string;
+};
+
+export function rejectionOf(info: unknown): RateLimitRejection | undefined {
+  const rate = info as Record<string, unknown> | null;
+  if (!rate || typeof rate !== "object" || rate.status !== "rejected") return undefined;
+  return {
+    resetsAt: validResetsAt(rate.resetsAt),
+    rateLimitType: typeof rate.rateLimitType === "string" ? rate.rateLimitType : undefined,
+    overageDisabledReason:
+      typeof rate.overageDisabledReason === "string" ? rate.overageDisabledReason : undefined,
+  };
+}

@@ -2479,7 +2479,9 @@ describe("persistent CLI process", () => {
       );
       await vi.advanceTimersByTimeAsync(0);
       expect(doneOf(2).reason).toBe("stop");
-      expect(doneOf(2).message.usage.input).toBe(3);
+      // The steer's CLI turn reports 6 in total and already published 2:
+      // 4 remain. The earlier CLI turn's usage is not subtracted again.
+      expect(doneOf(2).message.usage.input).toBe(4);
     });
 
     it("retires without releasing a quarantined tool call when Pi aborts an unconsumed steer", async () => {

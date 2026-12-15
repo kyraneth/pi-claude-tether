@@ -95,6 +95,14 @@ export interface HandoffReceiptMismatch {
   observed: ReceiptContentMetadata;
 }
 
+/** A rejected CLI turn: the terminal that ended it and what the CLI reported. */
+export type QuotaRejectionDetails = {
+  trigger: string;
+  window: string | null;
+  resetsAt: number | null;
+  outputBlocks: number;
+};
+export type LedgerEpisode = { episodeId: string | null; triggerMode: EpisodeMode | null };
 export type EpisodeMode = "spawn" | "turn" | "handoff";
 export class RequestLedger {
   static toolCatalogStaged(toolCount: number): void {
@@ -279,6 +287,24 @@ export class RequestLedger {
   exit(code: number | null): void {
     this.flushDetached();
     this.record("process_exit", { exitCode: code });
+  }
+
+  /** One subscription-quota rejection per CLI turn, and what became of the turn. */
+  accountQuotaRejected(
+    details: QuotaRejectionDetails & {
+      failover: "moved" | "not_applied" | "off";
+      /** The account the turn moved to; null unless moved. */
+      destination: string | null;
+      notAppliedReason: string | null;
+    },
+    /** The episode the rejection ended, when recorded after it closed. */
+    episode?: LedgerEpisode,
+  ): void {
+    this.record("account_quota_rejected", { ...details, ...(episode ?? {}) });
+  }
+  /** The open episode, to record a row about it after it closes. */
+  currentEpisode(): LedgerEpisode {
+    return { episodeId: this.episodeId, triggerMode: this.mode };
   }
 
   /** Called once at stdout ingress, even detached; never on buffered replay. */

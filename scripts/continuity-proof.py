@@ -267,9 +267,12 @@ function limitRejected() {
   result("You've hit your weekly limit \u00b7 resets Jan 1, 12am (Europe/Paris)");
 }
 let turn, lastToolResult, seq = 0;
-const usage = {input_tokens:5,output_tokens:3,cache_read_input_tokens:200,cache_creation_input_tokens:0};
+const warmUsage = {input_tokens:5,output_tokens:3,cache_read_input_tokens:200,cache_creation_input_tokens:0};
+// A process's first request finds nothing cached: it writes what later ones read.
+const coldUsage = {...warmUsage,cache_read_input_tokens:0,cache_creation_input_tokens:200};
 const frame = event => emit({type:'stream_event',event,parent_tool_use_id:null,session_id:session});
 function cycle(text, tool) {
+  const usage = seq === 0 ? coldUsage : warmUsage;
   const id = 'msg-continuity-'+process.pid+'-'+(++seq);
   for (const [key,value] of Object.entries(usage)) turn.usage[key] = (turn.usage[key] ?? 0) + value;
   const content = tool ? [{type:'tool_use',id:tool.id,name:'mcp__custom-tools__continuity_tool',input:{mode:tool.mode}}] : [{type:'text',text}];
@@ -307,8 +310,9 @@ function user(msg) {
     throw new Error('Steering smuggled into a tool_result instead of an independent user');
   turn = {uuid:msg.uuid,usage:{input_tokens:0,output_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0},
     rejectAfter:failover && text.includes('FAILOVER-TOOL')};
-  // --replay-user-messages is the real consumption acknowledgment boundary.
-  emit({...msg,type:'user',session_id:session,parent_tool_use_id:null});
+  // --replay-user-messages is the real consumption acknowledgment boundary;
+  // Claude Code marks the echo isReplay:true (2.1.x bundle: bet()/replay echo).
+  emit({...msg,type:'user',session_id:session,parent_tool_use_id:null,isReplay:true});
   const mode = text.match(/mode\s+["']?(plain|abort|steer)/)?.[1];
   if (mode) {
     const id = 'tool-continuity-'+process.pid+'-'+seq;
@@ -741,7 +745,7 @@ def failover_qualification(output, measurements, manifest):
     cli_rows = [json.loads(line) for line in (output / "cli-metadata.jsonl").read_text().splitlines()]
     spawns = [r for r in cli_rows if r.get("type") == "cli_spawn" and not r.get("probe")]
     by_name = {s["name"]: s for s in measurements["scenarios"]}
-    for name in ("failover-limit", "failover-stays", "failover-tool-rejection", "failover-still-b"):
+    for name in ("failover-limit", "failover-stays", "failover-tool-rejection", "failover-all-marked"):
         if name not in by_name:
             failures.append(f"Failover scenario missing from measurements: {name}")
     if failures:
@@ -757,18 +761,20 @@ def failover_qualification(output, measurements, manifest):
         failures.append(f"failover-limit must add exactly one CLI spawn, observed {s1['cliStarts']}")
     elif "/accounts/b/" not in (s1_spawns[0].get("configDir") or ""):
         failures.append(f"failover-limit respawn ran under {s1_spawns[0].get('configDir')!r}, not account b")
-    # Warm b serves the next turn, the tool-rejection replays nothing, and the
-    # final turn spawns fresh on b because the default is still exhausted.
-    for name, expected in (("failover-stays", 0), ("failover-tool-rejection", 0), ("failover-still-b", 1)):
+    # Warm b serves the next turn and the tool-rejection replays nothing (no
+    # account is ready). With every account marked, the final turn still asks
+    # the pinned default account, freshly spawned.
+    for name, expected in (("failover-stays", 0), ("failover-tool-rejection", 0), ("failover-all-marked", 1)):
         observed = by_name[name]["cliStarts"]
         if observed != expected:
             failures.append(f"{name} must add {expected} CLI spawns, observed {observed}")
-    s4_spawns = window_spawns(by_name["failover-still-b"])
-    if len(s4_spawns) == 1 and "/accounts/b/" not in (s4_spawns[0].get("configDir") or ""):
-        failures.append(f"failover-still-b spawned under {s4_spawns[0].get('configDir')!r}, not account b")
+    s4_spawns = window_spawns(by_name["failover-all-marked"])
+    if len(s4_spawns) == 1 and "/accounts/" in (s4_spawns[0].get("configDir") or ""):
+        failures.append(f"failover-all-marked spawned under {s4_spawns[0].get('configDir')!r}, not the pinned default")
 
-    # Exhaustion: the default is pinned until its CLI-reported resetsAt; the
-    # tool-rejection on b must not have marked anything.
+    # Exhaustion: each rejected account is marked until its CLI-reported
+    # resetsAt: default from the turn-start limit, b from its rejection
+    # right after a tool result.
     pcc_state = output / "pcc-state"
     default_pin = pcc_state / "account-exhausted-default.json"
     if not default_pin.is_file():
@@ -777,8 +783,13 @@ def failover_qualification(output, measurements, manifest):
         resets_at = json.loads(default_pin.read_text()).get("resetsAt")
         if not isinstance(resets_at, (int, float)) or resets_at <= s1["startWall"] + 3600:
             failures.append(f"Default resetsAt is not a future CLI-reported time: {resets_at!r}")
-    if (pcc_state / "account-exhausted-b.json").exists():
-        failures.append("Account b was marked exhausted by a post-tool rejection; it must not be")
+    b_pin = pcc_state / "account-exhausted-b.json"
+    if not b_pin.is_file():
+        failures.append("Account b's post-tool rejection was not recorded as exhaustion")
+    else:
+        b_resets = json.loads(b_pin.read_text()).get("resetsAt")
+        if not isinstance(b_resets, (int, float)) or b_resets <= by_name["failover-tool-rejection"]["startWall"]:
+            failures.append(f"Account b's resetsAt is not a future CLI-reported time: {b_resets!r}")
 
     # Ledger: every row in a failover window names an account, never a path.
     ledger_path = output / "request-ledger.jsonl"
@@ -800,7 +811,7 @@ def failover_qualification(output, measurements, manifest):
                 rows.append(row)
         return rows
 
-    for name in ("failover-limit", "failover-stays", "failover-tool-rejection", "failover-still-b"):
+    for name in ("failover-limit", "failover-stays", "failover-tool-rejection", "failover-all-marked"):
         rows = window_accounts(by_name[name])
         if not rows:
             failures.append(f"No ledger rows in {name}")
@@ -809,10 +820,23 @@ def failover_qualification(output, measurements, manifest):
         if name == "failover-limit":
             if accounts != {"default", "b"}:
                 failures.append(f"failover-limit ledger must name both accounts, found {sorted(a for a in accounts if a)}")
+        elif name == "failover-all-marked":
+            if "default" not in accounts:
+                failures.append(f"failover-all-marked ledger must name the pinned default, found {sorted(a for a in accounts if a)}")
         elif accounts != {"b"}:
             failures.append(f"{name} ledger must name only account b, found {sorted(a for a in accounts if a)}")
         if any("claude-config" in json.dumps(r) for r in rows):
             failures.append(f"{name} ledger leaks a config path; only the account name may travel")
+    # Exactly one account_quota_rejected row per rejection, with its outcome:
+    # the turn-start limit moved default to b; b's rejection after a tool
+    # result never moved .
+    quota = [
+        (r.get("account"), r.get("trigger"), r.get("failover"), r.get("destination"), r.get("triggerMode"))
+        for r in ledger if r.get("type") == "account_quota_rejected"
+    ]
+    expected_quota = [("default", "result", "moved", "b", "turn"), ("b", "result", "not_applied", None, "handoff")]
+    if quota != expected_quota:
+        failures.append(f"account_quota_rejected rows must be {expected_quota}, found {quota}")
     manifest["failoverSpawns"] = len(spawns)
     return failures
 
@@ -1299,16 +1323,24 @@ async def run(args):
             scenario["marker"] = await check_marker(cursor, "STILL-B")
             await finish(scenario)
 
-            # A rejection that arrives after a tool ran must NOT replay: the
-            # tool effect happened once, and the account is not marked.
+            # A rejection right after b's confirmed tool result marks b.
             scenario, cursor = await start("failover-tool-rejection")
             await prompt('Call continuity_tool exactly once with mode "plain". FAILOVER-TOOL')
             await rpc.settled(cursor)
             scenario["marker"] = await check_error_marker(cursor, "weekly limit")
+            # Option B: it never moves after a tool exchange; it says
+            # why and asks for "continue". Nothing replays.
+            if "during a tool exchange" not in scenario["marker"] or 'send "continue"' not in scenario["marker"]:
+                raise RuntimeError(f"Tool-rejection failure did not explain the tool exchange: {scenario['marker']!r}")
+            # b's rejection is marked before the error is worded: with
+            # default still marked, it must not promise b for the next turn.
+            if "next turn starts on account b" in scenario["marker"] or "Every declared account is marked exhausted" not in scenario["marker"]:
+                raise RuntimeError(f"Tool-rejection failure named a marked account for the next turn: {scenario['marker']!r}")
             await finish(scenario)
 
-            # Still on b afterwards: the tool-rejection marked nothing.
-            scenario, cursor = await start("failover-still-b")
+            # Every account is marked: the next turn still asks the pinned
+            # account, and Claude's answer decides.
+            scenario, cursor = await start("failover-all-marked")
             await prompt("Do not call tools. Reply exactly STILL-B.")
             await rpc.settled(cursor)
             scenario["marker"] = await check_marker(cursor, "STILL-B")

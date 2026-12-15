@@ -114,7 +114,7 @@ This independent extension isn’t an Anthropic product. Check your plan’s ter
 
 ## Versions
 
-**0.13.5** updates the description to match how the connector handles Pi’s prompt, tools and history. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
+**0.13.6** stops a turn that hits a subscription limit after a tool call, names the next account and asks you to continue; it also records every limit hit and counts steered turns’ usage correctly. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
 
 Part of the Pi tether family:
 

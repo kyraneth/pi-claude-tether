@@ -22,7 +22,6 @@ import {
   isSingleDefaultAccountSet,
   isAccountExhausted,
   isAccountPending,
-  markAccountExhausted,
   selectFailoverAccount,
   accountResetTimes,
 } from "./accounts.js";
@@ -70,6 +69,7 @@ import {
   getCliLifecycleRevision,
   parkCliProcess,
   takeParkedCliProcess,
+  reclaimParkedCliProcess,
   INTERRUPT_GRACE_MS,
   type EpisodeSink,
 } from "./cli-process.js";
@@ -83,10 +83,12 @@ import {
   lastRetirementCause,
   type HandoffReceiptMismatch,
 } from "./request-ledger.js";
+import type { LedgerEpisode, QuotaRejectionDetails } from "./request-ledger.js";
 import {
   allowUsageCredits,
   isOverageBilled,
   rateLimitHeaders,
+  resetText,
 } from "./rate-limit.js";
 
 function schemaBytes(path: string | undefined): number | null {
@@ -503,6 +505,30 @@ export function streamViaCli(
   const primaryAccount = attemptAccount;
   const expiredLogins = new Map<string, string>();
   let lastFailoverError: string | undefined;
+  // The quota rejection that chose to move, recorded once the replacement
+  // actually answers or fails to.
+  let eligibleRejection:
+    | (QuotaRejectionDetails & { ledger: CliProcess["ledger"]; episode?: LedgerEpisode })
+    | undefined;
+  // Which kind of move the latest failover was: only a login move asks the
+  // next account's login status.
+  let moveKind: "login" | "quota" | undefined;
+
+  /** Record the moving rejection once: moved, or why the move did not happen. */
+  function settleMove(destination: string | null, reason: string | null): void {
+    if (!eligibleRejection) return;
+    const { ledger, episode, ...details } = eligibleRejection;
+    eligibleRejection = undefined;
+    ledger?.accountQuotaRejected(
+      {
+        ...details,
+        failover: destination === null ? "not_applied" : "moved",
+        destination,
+        notAppliedReason: destination === null ? reason : null,
+      },
+      episode,
+    );
+  }
   let switchDisclosed = false;
 
   function discloseExpiredSwitch(): void {
@@ -543,6 +569,51 @@ function unconfirmedReceiptError(mismatch?: HandoffReceiptMismatch): string {
   );
 }
 
+/** Usage published since a steer: a counter the steer had not seen started at zero. */
+function sinceSteer(now: UsageCounts, atSteer: UsageCounts): UsageCounts {
+  const out: UsageCounts = {};
+  for (const [key, n] of Object.entries(now) as [keyof UsageCounts, number][])
+    out[key] = Math.max(0, n - (atSteer[key] ?? 0));
+  return out;
+}
+
+/** Each declared account's current mark, for errors that name them. */
+function markedResets(set: string[]): string {
+  const now = Math.floor(Date.now() / 1000);
+  return accountResetTimes(set)
+    .map(({ account, resetsAt }) =>
+      resetsAt === null || resetsAt <= now
+        ? `${account}: not marked`
+        : `${account}: marked until ${resetText(resetsAt)}`,
+    )
+    .join("; ");
+}
+
+/**
+ * Where the next turn starts, through the same selection a new turn uses.
+ * When every account is marked it still asks one: the vendor's answer is
+ * authoritative and a recovered account shows up at once.
+ */
+function nextTurnAccount(): string {
+  // Current declarations and failover setting, not the turn's: the forecast
+  // is the selection the next call makes.
+  let set: string[];
+  let next: string;
+  let failover: boolean;
+  try {
+    set = parseAccountSet();
+    failover = failoverEnabled();
+    next = pickInitialAccount(set, failover);
+  } catch {
+    return "The next turn's account could not be determined.";
+  }
+  // Failover off: selection ignores marks.
+  if (!failover || !isAccountExhausted(next)) return `The next turn starts on account ${next}.`;
+  return set.every((account) => isAccountExhausted(account))
+    ? `Every declared account is marked exhausted (${markedResets(set)}); the next turn still asks account ${next}, and Claude's answer decides.`
+    : `The next turn asks account ${next} (${markedResets(set)}).`;
+}
+
 /** Process loss after every handed-off result was confirmed; not retryable. */
 const HANDOFF_PROCESS_LOSS =
   "Claude Code exited after confirming every handed-off tool result, before finishing the turn. " +
@@ -557,15 +628,10 @@ const HANDOFF_PROCESS_LOSS =
     let receiptMismatchFailed = false;
     let accountFailover = false;
     let sawTurnActivity = false;
-    // Subscription-limit rejection reported by the CLI this attempt. Only a
-    // zero-output failure may fail over; anything emitted keeps today's failure.
-    let rejectedRateLimit:
-      | {
-          resetsAt?: number;
-          rateLimitType?: string;
-          overageDisabledReason?: string;
-        }
-      | undefined;
+    // This CLI turn's subscription-limit rejection, bound by the process at
+    // ingress and settled there once. Only a zero-output failure at the
+    // start of a turn may fail over; anything else fails and marks.
+    const rejection = () => cli?.turnRejection;
     // Whether the CLI reported overage billing this attempt (usage-credit
     // guard). Independent of the rejection above: even a successful turn
     // billed to overage fails unless opted in.
@@ -573,27 +639,9 @@ const HANDOFF_PROCESS_LOSS =
     // Latest rate-limit state observed this attempt, forwarded to Pi's
     // after_provider_response as anthropic-ratelimit-unified-* headers.
     let latestRateLimitInfo: Record<string, unknown> | undefined;
-    /** Rejection is authoritative even when the CLI omits the reset time. */
     function noteRateLimit(info: unknown): void {
       const rate = info as any;
       if (rate && typeof rate === "object") {
-        if (rate.status === "rejected") {
-          rejectedRateLimit = {
-            resetsAt:
-              typeof rate.resetsAt === "number" &&
-              Number.isFinite(new Date(rate.resetsAt * 1000).getTime())
-                ? rate.resetsAt
-                : undefined,
-            rateLimitType:
-              typeof rate.rateLimitType === "string"
-                ? rate.rateLimitType
-                : undefined,
-            overageDisabledReason:
-              typeof rate.overageDisabledReason === "string"
-                ? rate.overageDisabledReason
-                : undefined,
-          };
-        }
         // Overage billing is the usage-credit guard signal, evaluated at
         // result time for error and success results alike.
         if (isOverageBilled(rate)) overageBilled = true;
@@ -604,10 +652,21 @@ const HANDOFF_PROCESS_LOSS =
     // Track HANDOFF tool_use blocks (custom pi tools) for the decision at
     // message_stop. Built-ins run natively and never end the episode.
     let sawHandoffTool = false;
+    // A queued steer was written: a new Claude Code turn, with no tool
+    // exchange of its own yet.
+    let steerWritten = false;
+    // Usage this episode had published when the steer was written.
+    let usageAtSteer: UsageCounts | undefined;
+    // The current Claude Code turn started a handoff tool call, as the frame
+    // arrived and before Pi's observer could fail on it: for finality and
+    // explanation only, never handoff readiness.
+    let turnToolStarted = false;
     let malformedHandoff = false;
     // Set once we have asked the CLI to end the turn (handoff fallback or
     // abort): stream content is frozen and only the result envelope is awaited.
     let selfInterrupted = false;
+    // The interrupt that hands non-proxied tool calls to Pi.
+    let interruptedForTools = false;
     // Set on pi-initiated abort so the turn ends quietly, not as an error.
     let aborted = false;
     // CLI session this attempt staged its system prompt under, so the finally
@@ -927,11 +986,47 @@ const HANDOFF_PROCESS_LOSS =
         const spawnConfigDir = singleDefault ? undefined : accountConfigDir(attemptAccount);
         const version = await verifyContextCli(options?.signal, spawnConfigDir);
         if (invalidated() || options?.signal?.aborted) {
+          settleMove(null, "the request was cancelled before the move started");
           failPiRequest(
             "Request aborted or invalidated by CLI lifecycle",
             "aborted",
           );
           return "ok";
+        }
+        // The move's destination may have been removed, marked or started a
+        // new sign-in while this attempt prepared: check right before the
+        // spawn. The deliberate pinned fallback is not a move.
+        // Every move, quota or login, rechecks its destination.
+        if (moveKind !== undefined) {
+          let declared: boolean;
+          try {
+            declared = parseAccountSet().includes(attemptAccount);
+          } catch {
+            declared = false;
+          }
+          if (!declared || isAccountExhausted(attemptAccount) || isAccountPending(attemptAccount)) {
+            // A login error carries no quota text to keep Pi from retrying, so
+            // it names no account label.
+            const why =
+              moveKind === "quota"
+                ? `account ${attemptAccount} became unavailable before the move could start`
+                : "the next signed-in account became unavailable before the move could start";
+            settleMove(null, why);
+            if (moveKind === "quota")
+              failPiRequest(
+                `${lastFailoverError ?? "Claude CLI request failed"} Account failover did not apply: ${why}. ${nextTurnAccount()}`,
+              );
+            else {
+              // The login error names accounts and its repair command; Pi's
+              // retry classifier reads labels, so it travels as a notice and
+              // the terminal stays fixed.
+              disclose(
+                `pi-claude-tether: ${[...new Set([...expiredLogins.values(), ...(lastFailoverError ? [lastFailoverError] : [])])].join(" ")}`,
+              );
+              failPiRequest(`Claude login expired and account failover did not apply: ${why}.`);
+            }
+            return "ok";
+          }
         }
         const proc = spawnClaude(model.id, systemPrompt || undefined, {
           cwd,
@@ -953,6 +1048,8 @@ const HANDOFF_PROCESS_LOSS =
           version,
           loginFailover: expiredLogins.size ? { primary: primaryAccount, account: attemptAccount } : undefined,
           allowHandoff,
+          account: attemptAccount,
+          quotaFailover: failover && multiAccount,
           getStderr,
           thinking,
           onNotice: options?.onNotice,
@@ -1043,10 +1140,22 @@ const HANDOFF_PROCESS_LOSS =
       const finishedPromise = new Promise<void>((r) => (resolveFinished = r));
 
       /** Detach from the process and let the driver push done. */
+      // The ended episode, for a settlement that can only happen after it.
+      let finishedEpisode: LedgerEpisode | undefined;
       function finishEpisode() {
         if (finished) return;
         finished = true;
         clearTimeout(abortDrainTimer);
+        // A rejection this request did not settle is settled as it releases
+        // the process, inside its episode, once the CLI turn ended or the
+        // process exited. A live tool handoff keeps it for the request
+        // that continues the turn.
+        if (!live.alive || !live.turnActive)
+          settleRejection(
+            rejectedContinuation() ? "result" : "request_ended",
+            rejectedContinuation() ? notAppliedWhy() : "the Pi request ended without the quota error",
+          );
+        finishedEpisode = live.ledger?.currentEpisode();
         live.ledger?.endEpisode();
         live.detach();
         resolveFinished();
@@ -1054,6 +1163,7 @@ const HANDOFF_PROCESS_LOSS =
 
       function failReceiptMismatch(): boolean {
         if (!live.handoffReceiptMismatch) return false;
+        settleRejection("receipt_mismatch", "a handed-off tool result did not match its echo");
         // The old CLI is already strictly retired after an unverified receipt
         // for an executed tool. Stop this turn without automatic reimport so
         // no replacement CLI can re-run the tool without a deliberate next turn.
@@ -1121,6 +1231,139 @@ const HANDOFF_PROCESS_LOSS =
         endStreamWithError(HANDOFF_PROCESS_LOSS);
       }
 
+      /**
+       * After a tool exchange, an error from a rejected CLI turn must stop the
+       * turn whatever else it reports (the overage guard, an expired login,
+       * a CLI diagnostic): Pi's automatic retry or context-overflow recovery
+       * would continue it on the next account. "quota exceeded" keeps
+       * it out of the retry and "rate limit" out of the overflow recovery.
+       */
+      function finalAfterExchange(message: string, retireReason: string): string {
+        if (!rejection() || !exchangeOnTurn()) return message;
+        // The adapter's own quota error already carries all of it.
+        if (retireReason === "account_exhausted") return message;
+        // The forecast and next step, unless a missing receipt or process
+        // loss already gives its own instruction.
+        const ownInstruction =
+          retireReason === "handoff_unconfirmed" ||
+          live.unconfirmedHandoffIds.length > 0 ||
+          message.endsWith(HANDOFF_PROCESS_LOSS);
+        const next =
+          !ownInstruction
+            ? resultsSupplied()
+              ? ' The tool result is in Pi history; send "continue" to resume.'
+              : ' Send "continue" to resume.'
+            : "";
+        return `${message} Claude subscription quota exceeded (rate limit rejected) during this tool exchange, so the turn was not moved. ${nextTurnAccount()}${next}`;
+      }
+      /**
+       * This CLI turn's quota error. "quota exceeded" makes it final for Pi's
+       * retry classifier; "rate limit" excludes it from Pi's context-overflow
+       * recovery, whatever account names or CLI text follow.
+       */
+      function quotaErrorText(reported: string): string | undefined {
+        const rejected = rejection();
+        if (!rejected) return undefined;
+        const resetsAt = rejected.resetsAt;
+        return `Claude subscription quota exceeded (rate limit rejected; ${rejected.rateLimitType ?? "unknown window"}; account ${attemptAccount}; ${resetsAt === undefined ? "reset unknown" : `resets ${resetText(resetsAt)}`}${rejected.overageDisabledReason ? `; overage disabled: ${rejected.overageDisabledReason}` : ""}). CLI reported: ${reported}`;
+      }
+      /** The error text of a result frame. */
+      function resultErrorText(r: any): string {
+        return String(
+          r.error ??
+            (typeof r.result === "string" && r.is_error ? r.result : undefined) ??
+            (Array.isArray(r.errors) && r.errors.length > 0
+              ? r.errors.join("; ")
+              : `Claude CLI returned ${r.subtype ?? "non-success result"}`),
+        );
+      }
+      /** Pi supplied a tool result to the current Claude Code turn. */
+      function resultsSupplied(): boolean {
+        return (mode === "handoff" && !steerWritten) || live.hasUnconfirmedHandoffResults;
+      }
+      /**
+       * A rejected Claude Code turn after a tool exchange that would end in
+       * something Pi continues by itself: a tool batch (forced after a
+       * malformed call's retirement, say) or a truncated answer Pi recovers,
+       * once that turn has ended or the process is gone. It is stopped with
+       * the quota error instead.
+       */
+      /** The current Claude Code turn had a tool exchange: a result or a started call. */
+      function exchangeOnTurn(): boolean {
+        return resultsSupplied() || sawHandoffTool || turnToolStarted;
+      }
+      function rejectedContinuation(): boolean {
+        if (!rejection() || !exchangeOnTurn()) return false;
+        // A live handoff hands the result back to this same process and
+        // account; it keeps its rejection for the continuing request.
+        if (live.alive && !live.retired && live.turnActive) return false;
+        // Pi runs tool calls by content, whatever the stop label says.
+        const out = bridge.getOutput();
+        return (
+          out.stopReason === "length" ||
+          (out.content || []).some((c: any) => c.type === "toolCall")
+        );
+      }
+      /**
+       * Why a quota rejection did not move this turn, as recorded. After a
+       * tool exchange the turn never moves.
+       */
+      function notAppliedWhy(): string {
+        return resultsSupplied()
+          ? "the limit was reached during a tool exchange, so this turn was not moved"
+          : sawHandoffTool || turnToolStarted
+            ? "Claude Code had already started a tool call, so this turn was not moved"
+            : rejection()?.resetsAt === undefined
+              ? "the CLI reported no reset time"
+              : bridge.getOutput().content.length > 0
+                ? "the answer had already started"
+                : mode === "handoff" && steerWritten
+                  ? "the limit was reached on a message sent during a tool exchange, so this turn was not moved"
+                  : expiredLogins.size
+                    ? "this turn had already switched after an expired login"
+                    : "this turn could not move";
+      }
+      /**
+       * The quota error's explanation, failover on or off. Call after
+       * marking: it names where the next turn starts.
+       */
+      function failoverNotApplied(): string {
+        const explanation =
+          failover && multiAccount
+            ? ` Account failover did not apply: ${notAppliedWhy()}. ${nextTurnAccount()}`
+            : "";
+        // Without the failover explanation, still say why nothing resumed.
+        const why = explanation
+          ? ""
+          : resultsSupplied()
+            ? ` The limit was reached during a tool exchange. ${nextTurnAccount()}`
+            : sawHandoffTool || turnToolStarted
+              ? ` The limit was reached after Claude Code started a tool call. ${nextTurnAccount()}`
+              : "";
+        const guidance =
+          why +
+          (resultsSupplied()
+            ? ' The tool result is in Pi history; send "continue" to resume.'
+            : sawHandoffTool || turnToolStarted
+              ? ' Send "continue" to resume.'
+              : "");
+        return explanation + guidance;
+      }
+
+      /** Mark this turn's rejected account and record the rejection once. */
+      function settleRejection(trigger: string, reason: string | null): void {
+        live.settleRejection(
+          {
+            trigger,
+            outputBlocks: bridge.getOutput().content.length,
+            failover: failover && multiAccount ? "not_applied" : "off",
+            destination: null,
+            notAppliedReason: failover && multiAccount ? reason : null,
+          },
+          finished ? finishedEpisode : undefined,
+        );
+      }
+
       /** Held frames by kind and the tool_use ids they carried; no bodies. */
       function heldFrameSummary() {
         const heldFrames: Record<string, number> = {};
@@ -1177,6 +1420,8 @@ const HANDOFF_PROCESS_LOSS =
         unconfirmedTrigger?: string,
       ) {
         if (streamEnded || receiptMismatchFailed || accountFailover) return;
+        // Any terminal error after a rejection still marks and records it once.
+        settleRejection(retireReason, "the turn ended with another error first");
         if (failReceiptMismatch()) return;
         aborted ||= cancelled();
         if (retireReason === "handoff_unconfirmed") {
@@ -1198,7 +1443,7 @@ const HANDOFF_PROCESS_LOSS =
         const failedAssistant = {
           ...output,
           stopReason: aborted ? ("aborted" as const) : ("error" as const),
-          errorMessage: withExpiredLogins(errMsg),
+          errorMessage: finalAfterExchange(withExpiredLogins(errMsg), retireReason),
         };
         if (preserveProcess) {
           const acknowledged = !submittedTurn
@@ -1227,6 +1472,20 @@ const HANDOFF_PROCESS_LOSS =
         if (preserveProcess) releaseProcess("turn-end");
         else void live.retire([aborted ? "abort" : retireReason]);
         finishEpisode();
+      }
+
+      /**
+       * Stop a rejected continuation while this request still owns the
+       * process: settle, account held frames, end with the quota error and
+       * retire it, never handing it back to the pool first.
+       */
+      function stopRejectedContinuation(): void {
+        settleRejection("result", notAppliedWhy());
+        accountUnpublished(live.takeDetachedMessages());
+        endStreamWithError(
+          `${quotaErrorText("a rejected rate limit on this turn")}${failoverNotApplied()}`,
+          "account_exhausted",
+        );
       }
 
       /** The process is not coming back: drop it from every registry. */
@@ -1441,6 +1700,7 @@ const HANDOFF_PROCESS_LOSS =
       let inventoryVerified = initSeen || !expectedTools.length;
       let responseReady = !options?.onResponse;
       let responsePending = false;
+      let replayingSteer = false;
       let pendingClose: number | null | undefined;
       const sink: EpisodeSink = {
         onError(err) {
@@ -1492,7 +1752,30 @@ const HANDOFF_PROCESS_LOSS =
           finishEpisode();
         },
         onMessage(msg) {
+          // The replacement answered: the move that chose it happened. A
+          // cancellation first means it did not.
+          if (
+            newCliId !== undefined &&
+            (msg.type === "stream_event" || msg.type === "assistant" ||
+              msg.type === "rate_limit_event" || msg.type === "result")
+          ) {
+            if (cancelled())
+              settleMove(null, "the request was cancelled before the replacement answered");
+            else settleMove(attemptAccount, null);
+          }
           if (finished || accountFailover) return;
+          // A top-level handoff tool start counts for this Claude Code turn as
+          // it arrives, before the steer, init or observer gates can hold or
+          // drop it: finality and the no-move decision only.
+          if (
+            msg.type === "stream_event" &&
+            !(msg as any).parent_tool_use_id &&
+            msg.event.type === "content_block_start" &&
+            msg.event.content_block?.type === "tool_use" &&
+            msg.event.content_block.name &&
+            isHandoffClaudeTool(msg.event.content_block.name)
+          )
+            turnToolStarted = true;
           if (malformedHandoff) {
             accountUnpublished([msg]);
             return;
@@ -1607,12 +1890,18 @@ const HANDOFF_PROCESS_LOSS =
               return;
             }
           }
-          if (!live.hasPendingSteers && steerQueue.length) {
-            for (const frame of steerQueue.splice(0)) {
-              if (finished) break;
-              sink.onMessage(frame);
+          if (!live.hasPendingSteers && steerQueue.length && !replayingSteer) {
+            // The current frame follows the queued ones: replay it in order,
+            // so a stop partway through still accounts it with the rest.
+            steerQueue.push(msg);
+            replayingSteer = true;
+            try {
+              while (steerQueue.length && !finished) sink.onMessage(steerQueue.shift()!);
+            } finally {
+              replayingSteer = false;
             }
-            if (finished) return;
+            if (steerQueue.length) accountUnpublished(steerQueue.splice(0));
+            return;
           }
           // MCP calls can arrive while the response observer is pending. Keep
           // transport bookkeeping current, but publish no body before it settles.
@@ -1636,11 +1925,15 @@ const HANDOFF_PROCESS_LOSS =
             if (msg.type === "result" && !responsePending) {
               if (isErrorResult(msg)) {
                 responseReady = true;
+                // Frames held before it precede it: account them first, so its
+                // cumulative usage is not added on top of theirs.
+                accountUnpublished(responseQueue.splice(0));
                 sink.onMessage(msg);
                 return;
               }
               if (!initSeen) {
-                accountUnpublished([msg]);
+                // Held frames precede it: account them first.
+                accountUnpublished([...responseQueue.splice(0), msg]);
                 endStreamWithError(
                   "Claude CLI returned success without a validated initialization",
                 );
@@ -1841,10 +2134,16 @@ const HANDOFF_PROCESS_LOSS =
               // on `tools/call`. Hand the turn to pi now; the next call
               // answers the CLI on this same process. Nothing is written
               // to the CLI, so its transcript and cached prefix stay intact.
-              live.turnReported = addUsage(
-                turnReportedBefore,
-                bridge.getUsage() ?? {},
-              );
+              // Carry only the current CLI turn's reported usage: after a
+              // steer, the earlier turn's is not this turn's baseline.
+              live.turnReported =
+                usageAtSteer !== undefined
+                  ? sinceSteer(bridge.getUsage() ?? {}, usageAtSteer)
+                  : addUsage(turnReportedBefore, bridge.getUsage() ?? {});
+              if (rejectedContinuation()) {
+                stopRejectedContinuation();
+                return;
+              }
               releaseProcess("handoff");
               finishEpisode();
               return;
@@ -1852,6 +2151,7 @@ const HANDOFF_PROCESS_LOSS =
             // Without the proxy, interrupt the CLI cleanly. Pi executes the
             // returned calls, then a fresh process imports Pi's full history.
             selfInterrupted = true;
+            interruptedForTools = true;
             sendInterrupt(proc);
             return;
           }
@@ -1902,6 +2202,16 @@ const HANDOFF_PROCESS_LOSS =
             return;
           }
           const isError = isErrorResult(r);
+          // A rejection on the turn that asked for these tools ends it: the
+          // calls are not handed to Pi as if it had succeeded.
+          if (interruptedForTools && rejection() && !aborted) {
+            settleRejection("result", notAppliedWhy());
+            endStreamWithError(
+              `${quotaErrorText(resultErrorText(r))}${failoverNotApplied()}`,
+              "account_exhausted",
+            );
+            return;
+          }
           if (isError && !selfInterrupted && !aborted) {
             const errMsg =
               r.error ??
@@ -1911,10 +2221,9 @@ const HANDOFF_PROCESS_LOSS =
               (Array.isArray(r.errors) && r.errors.length > 0
                 ? r.errors.join("; ")
                 : `Claude CLI returned ${r.subtype ?? "non-success result"}`);
-            const resetsAt = rejectedRateLimit?.resetsAt;
-            const quotaError = rejectedRateLimit
-              ? `Claude subscription quota exceeded (${rejectedRateLimit.rateLimitType ?? "unknown window"}; account ${attemptAccount}; ${resetsAt === undefined ? "reset unknown" : `resets ${new Date(resetsAt * 1000).toISOString()}`}${rejectedRateLimit.overageDisabledReason ? `; overage disabled: ${rejectedRateLimit.overageDisabledReason}` : ""}). CLI reported: ${errMsg}`
-              : undefined;
+            const rejected = rejection();
+            const resetsAt = rejected?.resetsAt;
+            const quotaError = quotaErrorText(String(errMsg));
             const expiredLoginError =
               isExpiredLogin(errMsg) &&
               (!Array.isArray(r.errors) || r.errors.every(isExpiredLogin))
@@ -1932,19 +2241,37 @@ const HANDOFF_PROCESS_LOSS =
             const safeQuotaRejection =
               quotaError && resetsAt !== undefined && !expiredLoginError &&
               (!expiredLogins.size || !sawTurnActivity);
+            // Never after a tool exchange on this Claude Code turn: Pi handed it
+            // a result (handoff mode, unconfirmed results) or it started a tool
+            // call. A fresh process that imports Pi history, tool result
+            // included, is a turn start and moves here like any other: no
+            // Claude Code process saw that exchange live, the tool runs once
+            // and spend counts once. Likewise Pi's own retry of a retryable error
+            // published before a late rejection arrived: a fresh import, so
+            // a turn start.
             if (
               failover &&
               multiAccount &&
               (safeQuotaRejection || safeExpiredLogin) &&
               mode !== "handoff" &&
               !sawHandoffTool &&
+              !turnToolStarted &&
               !live.hasUnconfirmedHandoffResults &&
               bridge.getOutput().content.length === 0
             ) {
               // Both terminal rejections share the same retirement and replay
-              // path. Only quota has a reset time to persist.
-              if (quotaError && resetsAt !== undefined)
-                markAccountExhausted(attemptAccount, resetsAt);
+              // path. A quota rejection marks this account now and is recorded
+              // once the replacement answers or fails to.
+              if (quotaError && live.claimRejection())
+                eligibleRejection = {
+                  trigger: "result",
+                  window: rejected?.rateLimitType ?? null,
+                  resetsAt: resetsAt ?? null,
+                  outputBlocks: 0,
+                  ledger: live.ledger,
+                  episode: live.ledger?.currentEpisode(),
+                };
+              moveKind = quotaError ? "quota" : "login";
               if (expiredLoginError) expiredLogins.set(attemptAccount, expiredLoginError);
               lastFailoverError = expiredLoginError ?? quotaError;
               // Drain every unpublished gate through the same cycle owner
@@ -1972,7 +2299,14 @@ const HANDOFF_PROCESS_LOSS =
               return;
             }
             if (quotaError) {
-              endStreamWithError(quotaError, "account_exhausted");
+              // Mark and record even when this turn cannot move, so the next
+              // turn starts on a ready account. Nothing replays.
+              // Mark first: the explanation names where the next turn starts.
+              settleRejection("result", notAppliedWhy());
+              endStreamWithError(
+                `${quotaError}${failoverNotApplied()}`,
+                "account_exhausted",
+              );
               return;
             }
             if (
@@ -2049,7 +2383,15 @@ const HANDOFF_PROCESS_LOSS =
           if (drainingForUser) {
             drainingForUser = false;
             selfInterrupted = false;
+            // The drained turn's rejection is settled here, by this request,
+            // before the steer starts a new Claude Code turn.
+            settleRejection("steer_drain", "a steer was waiting on the tool exchange");
             sawHandoffTool = false;
+            turnToolStarted = false;
+            steerWritten = true;
+            // The steer's CLI turn reports from zero: only what this episode
+            // publishes from here on is already reported for it.
+            usageAtSteer = bridge.getUsage() ?? {};
             if (currentMainResult !== undefined)
               bankedMainResults = addUsage(bankedMainResults, currentMainResult);
             currentMainResult = undefined;
@@ -2073,6 +2415,10 @@ const HANDOFF_PROCESS_LOSS =
 
           // Park ordinary turns; an interrupted handoff requires a full Pi reimport.
           live.turnReported = ZERO_USAGE;
+          if (rejectedContinuation() && !aborted) {
+            stopRejectedContinuation();
+            return;
+          }
           if (selfInterrupted && !aborted) {
             void live.retire(["handoff_interrupt"]);
           } else {
@@ -2160,6 +2506,42 @@ const HANDOFF_PROCESS_LOSS =
       // Push done after the episode ends (async). Pushing synchronously
       // inside handleMessageStop prevents pi from executing tools.
       // Guard with streamEnded to avoid pushing done after an error was already pushed.
+      if (!streamEnded && rejectedContinuation()) {
+        // The rejection arrived after this request released the process.
+        // Nothing is handed on. If the process is still ours (parked for this
+        // session, or gone), its held result is accounted and it retires;
+        // if another request already took it, it is left alone.
+        const owned =
+          !live.alive ||
+          live.retired ||
+          (piSessionId !== undefined && reclaimParkedCliProcess(piSessionId, live));
+        if (owned) {
+          stopRejectedContinuation();
+          return "ok";
+        }
+        settleRejection("result", notAppliedWhy());
+        // Another request took the process. Until it attaches it has written
+        // nothing, so every buffered frame is the old turn's: account them all
+        // in order (an empty notification can precede the cumulative result),
+        // and the next turn on that process starts from zero.
+        if (!live.attached) {
+          accountUnpublished(live.takeDetachedMessages());
+          live.turnReported = ZERO_USAGE;
+        }
+        const output = finalizeUsage(bridge);
+        streamEnded = true;
+        stream.push({
+          type: "error",
+          reason: "error",
+          error: {
+            ...output,
+            stopReason: "error" as const,
+            errorMessage: `${quotaErrorText("a rejected rate limit on this turn")}${failoverNotApplied()}`,
+          },
+        } as any);
+        stream.end();
+        return "ok";
+      }
       if (!streamEnded) {
         const output = finalizeUsage(bridge);
 
@@ -2233,7 +2615,7 @@ const HANDOFF_PROCESS_LOSS =
           attemptedAccounts,
         );
         let next = pickNext();
-        if (expiredLogins.size) {
+        if (moveKind === "login") {
           // Expiry is neither quota exhaustion nor a reason to guess another
           // login is usable. Ask only eligible alternates via the official CLI.
           while (!cancelled() && next !== undefined) {
@@ -2252,11 +2634,12 @@ const HANDOFF_PROCESS_LOSS =
           }
         }
         if (next === undefined) {
+          settleMove(null, "no other account was ready");
           const resets = accountResetTimes(accountSet)
             .map(({ account, resetsAt }) =>
               resetsAt === null
                 ? `${account}: resets unknown`
-                : `${account}: resets ${new Date(resetsAt * 1000).toISOString()}`,
+                : `${account}: resets ${resetText(resetsAt)}`,
             )
             .join("; ");
           failPiRequest(
@@ -2270,6 +2653,7 @@ const HANDOFF_PROCESS_LOSS =
       }
     } catch (err: any) {
       {
+        settleMove(null, "the replacement Claude Code could not start");
         failPiRequest(
           options?.signal?.aborted
             ? "Request aborted"
@@ -2278,6 +2662,10 @@ const HANDOFF_PROCESS_LOSS =
         );
         return;
       }
+    } finally {
+      // A replacement that ended without a frame, or a request that ended
+      // before its replacement started, never moved.
+      settleMove(null, "the replacement Claude Code ended before answering");
     }
   })();
 

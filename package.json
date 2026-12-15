@@ -1,6 +1,6 @@
 {
   "name": "pi-claude-tether",
-  "version": "0.13.5",
+  "version": "0.13.6",
   "description": "Use your Claude subscription in Pi through the official Claude Code CLI; Pi runs your tools and keeps your history, with Pi's system prompt preserved, plus the client's own guidance and tether instructions.",
   "piTether": {
     "prompt": "exact",

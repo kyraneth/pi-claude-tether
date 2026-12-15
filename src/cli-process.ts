@@ -43,9 +43,13 @@ import {
 import type { NdjsonMessage } from "./types.js";
 import type {
   HandoffReceiptMismatch,
+  LedgerEpisode,
+  QuotaRejectionDetails,
   ReceiptContentMetadata,
   RequestLedger,
 } from "./request-ledger.js";
+import { rejectionOf, type RateLimitRejection } from "./rate-limit.js";
+import { markAccountExhausted } from "./accounts.js";
 import {
   thinkingControls,
   type CliThinking,
@@ -221,6 +225,10 @@ export class CliProcess implements HandoffTarget {
   readonly loginFailover?: { primary: string; account: string };
   /** True when proxied handoffs are on for this process. */
   readonly allowHandoff: boolean;
+  /** The declared account whose profile this process runs under; its marks are this account's. */
+  readonly account?: string;
+  /** Whether a quota rejection here could ever move accounts, for an unclaimed record. */
+  private readonly quotaFailover: boolean;
   readonly getStderr: () => string;
   private readonly onNotice?: (message: string) => void;
   /** Pi history acknowledged by this disposable process, never a second ledger. */
@@ -295,6 +303,61 @@ export class CliProcess implements HandoffTarget {
     string,
     { result: HandoffResult; settle: (delivered: boolean) => void }
   >();
+  /**
+   * This CLI turn's quota rejection, bound at stdout ingress whichever
+   * episode (or none) receives the frame. A later notice keeps what an
+   * earlier one already reported. Settled exactly once: by the Pi request
+   * attached when it ends, or, with none attached, at the next write, at a
+   * result after retirement, or at the process's exit.
+   */
+  private rejection:
+    | { info: RateLimitRejection; settled: boolean; marked: boolean }
+    | undefined;
+  get turnRejection(): RateLimitRejection | undefined {
+    return this.rejection?.info;
+  }
+
+  /** Take the turn's unsettled rejection and mark this process's account. */
+  claimRejection(): RateLimitRejection | undefined {
+    const rejection = this.rejection;
+    if (!rejection || rejection.settled) return undefined;
+    rejection.settled = true;
+    if (rejection.info.resetsAt !== undefined && this.account !== undefined) {
+      markAccountExhausted(this.account, rejection.info.resetsAt);
+      rejection.marked = true;
+    }
+    return rejection.info;
+  }
+
+  /** Claim, then record the rejection once. False when there was none to settle. */
+  settleRejection(
+    details: Omit<QuotaRejectionDetails, "window" | "resetsAt"> & {
+      failover: "moved" | "not_applied" | "off";
+      destination: string | null;
+      notAppliedReason: string | null;
+    },
+    episode?: LedgerEpisode,
+  ): boolean {
+    const rejection = this.claimRejection();
+    if (!rejection) return false;
+    this.ledger?.accountQuotaRejected(
+      { ...details, window: rejection.rateLimitType ?? null, resetsAt: rejection.resetsAt ?? null },
+      episode,
+    );
+    return true;
+  }
+
+  /** A rejection no Pi request settled still marks and records, once. */
+  private settleUnclaimedRejection(trigger: string): void {
+    this.settleRejection({
+      trigger,
+      outputBlocks: 0,
+      failover: this.quotaFailover ? "not_applied" : "off",
+      destination: null,
+      notAppliedReason: this.quotaFailover ? "no Pi request was attached when it ended" : null,
+    });
+  }
+
   get hasUnconfirmedHandoffResults(): boolean {
     return this.deliveryWaiters.size > 0;
   }
@@ -323,6 +386,8 @@ export class CliProcess implements HandoffTarget {
       version?: string;
       loginFailover?: CliProcess["loginFailover"];
       allowHandoff: boolean;
+      account?: string;
+      quotaFailover?: boolean;
       getStderr: () => string;
       thinking?: CliThinking;
       ledger?: RequestLedger;
@@ -337,6 +402,8 @@ export class CliProcess implements HandoffTarget {
     this.version = options.version;
     this.loginFailover = options.loginFailover;
     this.allowHandoff = options.allowHandoff;
+    this.account = options.account;
+    this.quotaFailover = options.quotaFailover ?? false;
     this.getStderr = options.getStderr;
     this.onNotice = options.onNotice;
     this.thinking = options.thinking ?? { kind: "default" };
@@ -431,6 +498,8 @@ export class CliProcess implements HandoffTarget {
   // ---- turn I/O -----------------------------------------------------------
 
   writeUser(prompt: string | any[]): void {
+    this.settleUnclaimedRejection("next_request");
+    this.rejection = undefined;
     this.unresolvedAtSettlement = [];
     this.turnActive = true;
     writeUserMessage(this.proc, prompt);
@@ -440,6 +509,9 @@ export class CliProcess implements HandoffTarget {
   writeSteer(blocks: any[]): void {
     if (this.turnActive)
       throw new Error("Steering requires a settled CLI turn");
+    // The drained request's rejection is its own, never the steer's.
+    this.settleUnclaimedRejection("steer_drain");
+    this.rejection = undefined;
     const uuid = randomUUID();
     this.unresolvedAtSettlement = [];
     try {
@@ -877,7 +949,38 @@ export class CliProcess implements HandoffTarget {
 
     // The turn is over before the episode sees the result, so an episode that
     // retires the process on it does not interrupt a turn that has ended.
+    if (msg.type === "rate_limit_event") {
+      const rejection = rejectionOf((msg as any).rate_limit_info);
+      if (
+        rejection &&
+        this.rejection?.settled &&
+        !this.rejection.marked &&
+        rejection.resetsAt !== undefined &&
+        this.account !== undefined
+      ) {
+        // Recorded already, but without a usable reset: the first one this
+        // same CLI turn reports still marks the account, once.
+        markAccountExhausted(this.account, rejection.resetsAt);
+        this.rejection.marked = true;
+        this.rejection.info = { ...this.rejection.info, resetsAt: rejection.resetsAt };
+      } else if (rejection && !this.rejection?.settled) {
+        const known = this.rejection?.info;
+        this.rejection = {
+          settled: false,
+          marked: false,
+          info: {
+            resetsAt: rejection.resetsAt ?? known?.resetsAt,
+            rateLimitType: rejection.rateLimitType ?? known?.rateLimitType,
+            overageDisabledReason: rejection.overageDisabledReason ?? known?.overageDisabledReason,
+          },
+        };
+      }
+    }
     if (msg.type === "result") this.turnActive = false;
+    // Retired with no Pi request attached (a receipt mismatch, say): nobody
+    // else will settle this turn's rejection.
+    if (msg.type === "result" && this.retired && !this.sink)
+      this.settleUnclaimedRejection("after_retirement");
 
     if (this.sink) {
       this.sink.onMessage(msg);
@@ -918,6 +1021,8 @@ export class CliProcess implements HandoffTarget {
     unregisterHandoffTarget(this.cliSessionId, this);
     this.failPendingCalls("the Claude CLI process exited.");
     this.failControlWaiters();
+    // An attached episode settles its own terminal when it sees the close.
+    if (!this.sink) this.settleUnclaimedRejection("process_exit");
     const waiters = this.closeWaiters;
     this.closeWaiters = [];
     for (const w of waiters) w();
@@ -968,6 +1073,14 @@ export function takeParkedCliProcess(
   cli.clearIdleTimer();
   if (!cli.alive || cli.retired) return undefined;
   return cli;
+}
+
+/** Take back this exact process if it is still parked for the session. */
+export function reclaimParkedCliProcess(piSessionId: string, cli: CliProcess): boolean {
+  if (parked.get(piSessionId) !== cli) return false;
+  parked.delete(piSessionId);
+  cli.clearIdleTimer();
+  return true;
 }
 
 export function parkedCliProcessCount(): number {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.6
+
+When a Claude subscription limit is hit after a tool exchange, the turn now stops instead of moving to another account. The error names the account the next turn starts on and asks you to send "continue". The tool result is already in Pi history, so the tool does not run again.
+
+Known limits: usage that arrives after an error has been shown can be missing from Pi's figures, though the request log keeps it. A tool result can be imported into a fresh Claude Code session if Claude Code ended its turn while Pi was running the tool. Both are tracked for a later release.
+
+- Every Claude subscription-limit rejection now marks the account that received it and is recorded once as `account_quota_rejected`, whether or not the turn moved, so that with failover on the next turn starts on a ready account. Before, a rejection after a tool exchange left the account unmarked and the next turn retried it first.
+- When failover cannot apply, the error says why and names the account the next turn starts on. After a tool exchange the turn still never moves; the error says the tool result is in Pi history and to send "continue". When every account is marked, a new turn still asks the pinned account and Claude's answer decides.
+- A move is checked again right before its replacement starts (still declared, not marked, not signing in) and recorded when the replacement answers. Only a move after an expired login asks the next account's login status.
+- An unreadable reset time (non-finite or past any real date) no longer marks an account or makes the quota error fail to format.
+- A steer followed by another tool handoff no longer subtracts the earlier CLI turn's usage from the steer's own result, so that turn's spend reaches Pi in full. Held frames before an early result are counted before its cumulative usage, so they are not counted twice.
+- Quota errors now say "rate limit" too, so Pi's context-overflow recovery can never compact and retry them on another account, whatever account names the message carries.
+
 ## 0.13.5
 
 - Keep the npm description, README tagline and release card in sync with how the connector handles Pi’s prompt, tools and history. Update the shared core dependency to 0.1.4.
