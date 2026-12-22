@@ -21,7 +21,7 @@ vi.mock("cross-spawn", async () => {
     spawn: vi.fn(() => cliProbe("2.1.263 (Claude Code)")),
     default: vi.fn(() => {
       const proc = new EventEmitter();
-      const stdin = { write: vi.fn(), end: vi.fn() };
+      const stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
       const stdout = new PassThrough();
       const stderr = new EventEmitter();
       (proc as any).stdin = stdin;
@@ -385,8 +385,17 @@ for(const v of ["confirmed","unconfirmed","empty","empty_result","clean"])it("pe
  const msgs=await run.settle();
  const alt=count()>1&&configDirOf(1)===accountConfigDir("b");
  await getObs("PENDING "+v,msgs[1],{seen:run.seen,alt,retry:run.autoRetry(),tools:run.tool.execute.mock.calls.length,history:msgs.map(x=>x.stopReason)});
+ // Totals derived from the frames: the drained turn's remainder (30/5)
+ // plus the steer turn's own counters. Variants where an observer failure
+ // follows the confirmed steer are tracked with late usage in the
+ // usage-after-error issue and are pinned there.
+ const usage=msgs.map((x:any)=>[x.stopReason,x.usage.cacheWrite,x.usage.output]);
+ if(v==="unconfirmed")expect(usage).toEqual([["toolUse",10,5],["error",70,10]]);
+ if(v==="empty_result")expect(usage).toEqual([["toolUse",10,5],["error",60,10]]);
  expect(alt).toBe(false); if(v!=="clean")expect(msgs[1].errorMessage).toContain("quota exceeded");
 });
+// "clean" ends the tool turn with a terminal that matches what was streamed.
+const matched=result({usage:{...totals(10),output_tokens:5}});
 for(const v of ["parallel","sequential","clean"])it("park and drain "+v,async()=>{
  enable();
  const order:any[]=[];
@@ -406,7 +415,7 @@ for(const v of ["parallel","sequential","clean"])it("park and drain "+v,async()=
      if(e.event?.type==="message_stop"&&v!=="sequential")concurrent=other();
    }}) as any);
    await tick();expect(count()).toBe(1);
-   p.stdout.write(_toolStop+(v==="clean"?completed:rejected()+fail));await tick();
+   p.stdout.write(_toolStop+(v==="clean"?matched:rejected()+fail));await tick();
    const m=await stopped.result();
    if(!concurrent){concurrent=other();await tick()}
    if(!results[2]&&count()===1&&p.stdin.end.mock.calls.length){p.stdout.end();await tick();p.emit("close",0);await tick()}
@@ -415,8 +424,72 @@ for(const v of ["parallel","sequential","clean"])it("park and drain "+v,async()=
    await tick();
    const c=results[2];
    await getObs("PARALLEL "+v,m,{order,other:[c?.stopReason,c?.errorMessage],input:written(p),end:p.stdin.end.mock.calls.length});
+   // Both requests' spend, each counted once on its own message.
+   expect([m,c].map((x:any)=>[x.stopReason,x.usage.cacheWrite,x.usage.output])).toEqual(
+     v==="clean"?[["toolUse",10,5],["stop",50,5]]:[["error",40,5],["stop",50,5]]);
    expect(c?.stopReason).toBe("stop");
  }finally{pa.mockRestore();pr.mockRestore();pt.mockRestore()}
+});
+// Known loss, kept as explicit regressions until the remainder of an ended
+// tool turn has an accounting owner. A tool turn's terminal that reports more
+// than was streamed (40/10 against 10/5) arrives after the request released
+// the process: its 30/5 reaches neither Pi message, and the next independent
+// turn on that process has the old turn's 10/5 deducted from its own result.
+// These are expected to fail today; when the owner lands they pass and must
+// become ordinary tests.
+for(const [v,tail,follow,expected] of [
+  ["remainder","larger","stream",[90,15]],
+  ["result-only follow-up","larger","result",[90,15]],
+  ["result-only follow-up after a matching terminal","matched","result",[60,10]],
+] as const)it.fails("ended tool turn: spend is conserved ("+v+")",async()=>{
+ enable();
+ const first=streamViaCli(model,{messages:[_usr]},opts("conserve") as any);
+ await tick();const p=procAt(0);_finish(p);await tick();
+ const prev=[_usr,await first.result()];
+ const context=(msg:string)=>({messages:[...prev,{role:"user",content:msg,timestamp:2}]});
+ // The next independent request takes the parked process as soon as the tool
+ // turn stops, before that turn's terminal arrives.
+ let next:any;
+ const stopped=streamViaCli(model,context("asking for a tool"),opts("conserve",{onProviderStreamEvent:async(e:any)=>{
+   if(e.event?.type==="message_stop")next=streamViaCli(model,context("other request"),opts("conserve") as any);
+ }}) as any);
+ await tick();
+ p.stdout.write(_toolStop+(tail==="larger"?completed:matched));await tick();
+ const m=await stopped.result();
+ await tick();
+ expect(count()).toBe(1);expect(written(p).at(-1)).toContain("other request");
+ if(follow==="stream")_finish(p);
+ else p.stdout.write(result({result:"done",usage:{...totals(50),output_tokens:5}}));
+ await tick();
+ const c=await next.result();
+ expect(c.stopReason).toBe("stop");
+ // Everything after the warm-up turn: the tool turn's terminal plus the
+ // next turn's own 50/5.
+ expect([m.usage.cacheWrite+c.usage.cacheWrite,(m.usage.output??0)+(c.usage.output??0)]).toEqual(expected);
+});
+// A parked process's frames that arrive before the next user write belong to
+// its old turn. A tool start among them must not make the new turn look like
+// it started a tool: a zero-output rejection on the new turn still moves.
+for(const v of ["stale_start","clean"])it("parked tool start "+v,async()=>{
+ enable();
+ const first=streamViaCli(model,{messages:[_usr]},opts("stale") as any);
+ await tick();const p=procAt(0);_finish(p);await tick();
+ const prev=[_usr,await first.result()];
+ if(v==="stale_start")p.stdout.write(startCycle(totals(5))+handoffToolUse("old","mcp__custom-tools__x",{}));
+ await tick();
+ const st=streamViaCli(model,{messages:[...prev,{role:"user",content:"next",timestamp:2}]},opts("stale") as any);
+ await tick();
+ expect(count()).toBe(1);
+ expect(written(p).at(-1)).toContain("next");
+ p.stdout.write(_reject);await tick();
+ if(count()>1)_finish(procAt(1));
+ await tick();
+ const m=await st.result();
+ const qs=await getObs("STALE "+v,m);
+ expect(count()).toBe(2);
+ expect(configDirOf(1)).toBe(accountConfigDir("b"));
+ expect(m.stopReason).toBe("stop");
+ expect(q(qs)).toEqual([["default","result","moved","b",null]]);
 });
 for(const v of ["no_init","late_init","host","inventory","init","no_tool"])it("response gate "+v,async()=>{
  enable();
@@ -434,6 +507,8 @@ for(const v of ["no_init","late_init","host","inventory","init","no_tool"])it("r
  expect(count()).toBe(v==="no_tool"?2:1);
  // The held start precedes the cumulative terminal: counted once.
  if(["no_init","late_init","host","init"].includes(v))expect(m.usage.cacheWrite).toBe(40);
+ // Moved before any tool: the rejected attempt (40) plus b's answer (50).
+ if(v==="no_tool")expect(m.usage.cacheWrite).toBe(90);
 });
 for(const v of ["sync","double","held_close","held","clean","text"])it("tail usage "+v,async()=>{
  enable();

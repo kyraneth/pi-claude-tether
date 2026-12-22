@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { connect } from "node:net";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -111,7 +111,10 @@ describe("handoff broker", () => {
       // No mode bits on a pipe: the name must not be derivable from the pid.
       expect(p).toMatch(/-[0-9a-f]{24}$/);
     } else {
-      expect(p.startsWith(tmpdir())).toBe(true);
+      // pi-tether-core 0.1.5 keeps the runtime directory outside the
+      // session-writable TMPDIR, so a scratch cleanup cannot delete it.
+      const scratch = realpathSync(tmpdir());
+      expect(dirname(p) === scratch || dirname(p).startsWith(`${scratch}/`)).toBe(false);
       expect(p).toMatch(/pi-claude-[^/]+\/handoff\.sock$/);
       // The directory is the real gate: owner-only, unguessable name.
       expect(statSync(dirname(p)).mode & 0o777).toBe(0o700);

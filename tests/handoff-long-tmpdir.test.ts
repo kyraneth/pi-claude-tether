@@ -44,7 +44,8 @@ for (const base of ["tmp", "xdg", "unusable-xdg", "long-xdg"]) {
       delete process.env.XDG_RUNTIME_DIR;
       if (base !== "tmp") {
         if (base === "unusable-xdg") writeFileSync(xdg, "not a directory");
-        else mkdirSync(xdg, { recursive: true });
+        // pi-tether-core 0.1.5 uses XDG_RUNTIME_DIR only when it is exactly 0700.
+        else mkdirSync(xdg, { recursive: true, mode: 0o700 });
         process.env.XDG_RUNTIME_DIR = xdg;
       }
       const socket = await startHandoffBroker();

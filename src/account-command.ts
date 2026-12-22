@@ -260,7 +260,8 @@ export async function manageAccount(
   parsed: Exclude<Parsed, { action: "switch" }>,
   ui: AccountUI,
   signal?: AbortSignal,
-  beforeChange?: () => Promise<void>,
+  /** Before a login, logout or removal changes `account`'s authentication. */
+  beforeChange?: (account: string) => Promise<void>,
 ): Promise<void> {
   if (parsed.action === "usage") {
     ui.notify(ACCOUNT_USAGE, "warning");
@@ -343,7 +344,7 @@ export async function manageAccount(
       ))
     )
       return;
-    await beforeChange?.();
+    await beforeChange?.(name);
     if (parsed.revoke) await cliAuthLogout(dir, signal);
     if (signal?.aborted) throw new Error("Account removal cancelled");
     if (parsed.purge) rmSync(dir, { recursive: true, force: true });
@@ -384,7 +385,7 @@ export async function manageAccount(
     });
     writeAccounts(store);
   }
-  await beforeChange?.();
+  await beforeChange?.(name);
   const declaration = store.accounts.find((a) => a.name === name);
   await confirmNativeLogin(
     dir,

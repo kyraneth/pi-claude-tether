@@ -23,7 +23,7 @@ import { imageHeader, apiImage } from "./receipt-image-fixture";
 
 function fakeProc() {
   const proc: any = new EventEmitter();
-  proc.stdin = { write: vi.fn(), end: vi.fn() };
+  proc.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
   proc.stdout = new PassThrough();
   proc.stderr = new EventEmitter();
   proc.killed = false;

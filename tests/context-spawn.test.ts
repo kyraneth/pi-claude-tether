@@ -139,7 +139,7 @@ describe("default pi-owned launch", () => {
   });
 
   it("refuses non-pi execution even if a native permission request arrives", () => {
-    const stdin = { write: vi.fn() };
+    const stdin = { write: vi.fn(), on: vi.fn() };
     const request = {
       request_id: "x",
       request: { tool_name: "Bash", input: {} },

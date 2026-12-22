@@ -21,7 +21,7 @@ vi.mock("cross-spawn", () => ({
   spawn: vi.fn(),
   default: vi.fn(() => {
     const proc = new EventEmitter() as any;
-    proc.stdin = { write: vi.fn(), end: vi.fn() };
+    proc.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
     proc.stdout = new PassThrough();
     proc.stderr = new PassThrough();
     proc.exitCode = null;

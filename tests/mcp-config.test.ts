@@ -77,10 +77,8 @@ describe("writeMcpConfig", () => {
       },
     ]);
 
-    // mkdtempSync is what makes the directory 0700 and its name unguessable.
-    expect(mocks.mkdtempSync).toHaveBeenCalledWith(
-      expect.stringContaining("pi-claude-"),
-    );
+    // pi-tether-core creates the owner-only, randomly named directory.
+    expect(basename(runtimeDir())).toMatch(/^pi-claude-/);
     for (const call of mocks.writeFileSync.mock.calls) {
       // Directly inside the private directory, never a pid-derived path in
       // bare tmpdir. Compared through `dirname` rather than a regex because

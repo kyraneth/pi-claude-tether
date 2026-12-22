@@ -7,6 +7,7 @@
  */
 
 import spawn, { spawn as spawnProbe } from "cross-spawn";
+import { spawnGroupLeader, killProcessGroup } from "./process-group";
 import {
   accessSync,
   chmodSync,
@@ -18,7 +19,7 @@ import {
 } from "node:fs";
 import { delimiter, join } from "node:path";
 import type { ChildProcess } from "node:child_process";
-import { runtimeFile, RUNTIME_FILE_MODE } from "./runtime-dir.js";
+import { runtimeDir, runtimeFile, RUNTIME_FILE_MODE } from "./runtime-dir.js";
 // The default profile path lives in accounts.js (single owner); everything
 // here takes an explicit per-spawn directory instead of reading env itself.
 import { PI_CLAUDE_CONFIG_DIR } from "./accounts.js";
@@ -158,6 +159,7 @@ function cliOutput(
   args: string[],
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  killSignal?: NodeJS.Signals,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const onAbort = () => {
@@ -173,6 +175,7 @@ function cliOutput(
       const proc = spawnProbe("claude", args, {
         env,
         signal,
+        ...(killSignal ? { killSignal } : {}),
         stdio: ["ignore", "pipe", "ignore"],
       });
       let stdout = "";
@@ -197,6 +200,72 @@ function cliOutput(
       });
     } catch (error) {
       signal?.removeEventListener("abort", onAbort);
+      reject(error);
+    }
+  });
+}
+
+/**
+ * Claude Code's local `/usage` command for one account, in a process of its
+ * own: no model request, tools, MCP servers, hooks, settings sources or saved
+ * conversation (qualified on Claude Code 2.1.321). Slash commands are enabled
+ * only here; turn processes keep `--disable-slash-commands`. Returns the
+ * stream-json output and exit code; the caller interprets `usage_report`.
+ */
+export function runUsageReport(
+  claudeConfigDir: string,
+  signal: AbortSignal,
+  stop?: AbortSignal,
+): Promise<{ stdout: string; exitCode: number | null }> {
+  const env = cliEnvironment(claudeConfigDir);
+  Object.assign(env, {
+    CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+    ENABLE_TOOL_SEARCH: "false",
+  });
+  const args = [
+    "-p", "/usage",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--setting-sources", "",
+    "--settings", JSON.stringify({ disableAllHooks: true }),
+    "--tools", "",
+    "--no-chrome",
+    "--no-session-persistence",
+  ];
+  return new Promise((resolve, reject) => {
+    if (signal.aborted || stop?.aborted) return reject(new Error("Request aborted"));
+    try {
+      const proc = spawnProbe("claude", args, {
+        env,
+        signal,
+        // The tether's private runtime directory: no project files to read.
+        cwd: runtimeDir(),
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      let stdout = "";
+      proc.stdout!.setEncoding("utf8");
+      proc.stdout!.on("data", (data: string) => {
+        stdout += data;
+      });
+      // Settle on "close", once stdout has drained: a cancelled child can
+      // still have written a complete report ("close" follows "error").
+      let failure: Error | undefined;
+      proc.on("error", (error) => {
+        failure ??= error;
+      });
+      // Cancellation sends SIGTERM and lets the child finish writing. At
+      // shutdown nothing is left to read it, so the child is ended outright.
+      const end = () => proc.kill("SIGKILL");
+      stop?.addEventListener("abort", end, { once: true });
+      proc.on("close", (code) => {
+        stop?.removeEventListener("abort", end);
+        if (failure) reject(Object.assign(failure, { stdout }));
+        else resolve({ stdout, exitCode: code });
+      });
+    } catch (error) {
       reject(error);
     }
   });
@@ -432,13 +501,16 @@ export function spawnClaude(
   // https://code.claude.com/docs/en/env-vars#claude-code-mcp-tool-idle-timeout
   if (options?.mcpConfigPath) env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT ||= "0";
 
-  const proc = spawn("claude", args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    cwd: options?.cwd ?? process.cwd(),
-    env,
-  });
-
-  return proc as ChildProcess;
+  // Its own process group, so a forced kill also ends any descendant that
+  // inherited stdout and would otherwise keep EOF away.
+  const cwd = options?.cwd ?? process.cwd();
+  // On POSIX, its own anchored process group, so a forced kill also ends any
+  // descendant that inherited stdout and would otherwise keep EOF away.
+  // Windows keeps cross-spawn for .cmd shims.
+  if (process.platform === "win32") {
+    return spawn("claude", args, { stdio: ["pipe", "pipe", "pipe"], cwd, env });
+  }
+  return spawnGroupLeader("claude", args, { cwd, env });
 }
 
 /**
@@ -507,7 +579,7 @@ export function sendInterrupt(proc: ChildProcess): void {
 }
 
 /**
- * Force-kill a subprocess immediately via SIGKILL.
+ * Force-kill a subprocess and its process group immediately via SIGKILL.
  * No-ops if the process is already dead (killed or exited).
  * Cross-platform safe: Node.js treats SIGKILL as forceful termination on Windows.
  *
@@ -515,7 +587,7 @@ export function sendInterrupt(proc: ChildProcess): void {
  */
 export function forceKillProcess(proc: ChildProcess): void {
   if (proc.killed || proc.exitCode !== null) return;
-  proc.kill("SIGKILL");
+  killProcessGroup(proc);
 }
 
 /** Registry of active subprocesses for cleanup on teardown. */
@@ -529,7 +601,9 @@ const activeProcesses = new Set<ChildProcess>();
  */
 export function registerProcess(proc: ChildProcess): void {
   activeProcesses.add(proc);
+  // Close too: an anchored CLI whose exit went unobserved emits only close.
   proc.on("exit", () => activeProcesses.delete(proc));
+  proc.on("close", () => activeProcesses.delete(proc));
 }
 
 /**
@@ -658,6 +732,7 @@ export async function cliAuthLogout(dir: string, signal?: AbortSignal): Promise<
 export async function cliAuthStatus(
   claudeConfigDir: string,
   signal?: AbortSignal,
+  killSignal?: NodeJS.Signals,
 ): Promise<CliAuthStatus | undefined> {
   let stdout: string | Buffer = "";
   try {
@@ -665,6 +740,7 @@ export async function cliAuthStatus(
       ["auth", "status"],
       cliEnvironment(claudeConfigDir),
       signal,
+      killSignal,
     );
   } catch (err) {
     // A logged-out profile exits 1 but still prints its JSON.

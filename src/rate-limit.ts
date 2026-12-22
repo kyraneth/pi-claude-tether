@@ -137,3 +137,26 @@ export function rejectionOf(info: unknown): RateLimitRejection | undefined {
       typeof rate.overageDisabledReason === "string" ? rate.overageDisabledReason : undefined,
   };
 }
+
+/**
+ * Claude Code 2.1.321's own enumerations for pushed rate-limit detail. A value
+ * outside them is recorded as "unknown", never as its raw text: the field is
+ * public and a free-form string could carry identity.
+ */
+export const OVERAGE_DISABLED_REASONS: ReadonlySet<string> = new Set([
+  "overage_not_provisioned", "org_level_disabled", "org_level_disabled_until",
+  "out_of_credits", "seat_tier_level_disabled", "member_level_disabled",
+  "seat_tier_zero_credit_limit", "group_zero_credit_limit", "member_zero_credit_limit",
+  "org_service_level_disabled", "no_limits_configured", "fetch_error", "unknown",
+]);
+export const OVERAGE_STATUSES: ReadonlySet<string> = new Set(["allowed", "allowed_warning", "rejected"]);
+export const RATE_LIMIT_TYPES: ReadonlySet<string> = new Set([
+  "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet",
+  "seven_day_overage_included", "seven_day_oi", "overage",
+]);
+
+/** A known public code, "unknown" for any other present value, null when absent. */
+export function knownCode(value: unknown, known: ReadonlySet<string>): string | null {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" && known.has(value) ? value : "unknown";
+}

@@ -37,6 +37,7 @@ import {
   cleanupSystemPromptFile,
   sendInterrupt,
 } from "./process-manager.js";
+import { anchorPidOf, sentinelPidOf } from "./process-group.js";
 import {
   addCacheWriteSplit,
   createEventBridge,
@@ -292,6 +293,12 @@ type StreamViaCLiOptions = SimpleStreamOptions & {
   }) => Promise<StreamViaCLiOptions["mcpConfig"]>;
   /** Called with account rate-limit state as the CLI reports it. */
   onRateLimit?: (info: Record<string, unknown>, account?: string) => void;
+  /**
+   * The declared account whose CLI process (its own CLAUDE_CONFIG_DIR) serves
+   * this attempt, called when the attempt starts on it. Always the real
+   * account name, also for the single default profile.
+   */
+  onServingAccount?: (account: string) => void;
   onNotice?: (message: string) => void;
 };
 
@@ -614,6 +621,11 @@ function nextTurnAccount(): string {
     : `The next turn asks account ${next} (${markedResets(set)}).`;
 }
 
+/** A failure while the tether handled a CLI frame; not retryable. */
+const EPISODE_FAILURE =
+  "Claude tether stopped this turn after an internal failure; the cause is shown as a notice. " +
+  "Pi history is intact: send your next message to continue.";
+
 /** Process loss after every handed-off result was confirmed; not retryable. */
 const HANDOFF_PROCESS_LOSS =
   "Claude Code exited after confirming every handed-off tool result, before finishing the turn. " +
@@ -930,7 +942,9 @@ const HANDOFF_PROCESS_LOSS =
             failPiRequest("Request aborted", "aborted");
             return "ok";
           }
-          if (!applied) {
+          // Input refused while the change was in flight: no user turn can
+          // follow on this process.
+          if (!applied || (parkedCli.inputFailed && !parkedCli.turnActive)) {
             thinkingChangeFailed = true;
             mode = "spawn";
           }
@@ -1058,6 +1072,7 @@ const HANDOFF_PROCESS_LOSS =
             cliSessionId,
             requestedModel: model.id,
             pid: proc.pid,
+            anchorPid: anchorPidOf(proc),
             spawnCause,
             systemPromptBytes: Buffer.byteLength(systemPrompt ?? "", "utf8"),
             toolSchemaBytes: schemaBytes(mcpConfig?.schemaPath),
@@ -1079,6 +1094,9 @@ const HANDOFF_PROCESS_LOSS =
             account: accountLabel(attemptAccount),
           }),
         });
+        // Under a process-group anchor the CLI's pid arrives a moment later.
+        const spawned = cli;
+        proc.once?.("spawn", () => spawned.ledger?.notePid(proc.pid, sentinelPidOf(proc)));
         cli.ledger?.beginEpisode(mode);
         cli.writeUser(prompt);
       }
@@ -1089,6 +1107,11 @@ const HANDOFF_PROCESS_LOSS =
       }
       const live = cli;
       versions.push(live.version);
+      try {
+        options?.onServingAccount?.(attemptAccount);
+      } catch {
+        /* reporting the serving account must never break a turn */
+      }
       if (mode !== "spawn") live.ledger?.beginEpisode(mode);
       const proc = live.proc;
 
@@ -1766,8 +1789,11 @@ const HANDOFF_PROCESS_LOSS =
           if (finished || accountFailover) return;
           // A top-level handoff tool start counts for this Claude Code turn as
           // it arrives, before the steer, init or observer gates can hold or
-          // drop it: finality and the no-move decision only.
+          // drop it: finality and the no-move decision only. Frames that
+          // arrive before this request's user write belong to the parked
+          // process's old turn, not to this one.
           if (
+            !awaitingTurnWrite &&
             msg.type === "stream_event" &&
             !(msg as any).parent_tool_use_id &&
             msg.event.type === "content_block_start" &&
@@ -1976,7 +2002,8 @@ const HANDOFF_PROCESS_LOSS =
                       `Pi after_provider_response handler failed: ${error instanceof Error ? error.message : String(error)}`,
                     );
                   },
-                );
+                )
+                .catch(failEpisode);
             }
             return;
           }
@@ -1993,6 +2020,24 @@ const HANDOFF_PROCESS_LOSS =
           handleAcceptedFrame(msg);
         },
       };
+      // The sink runs inside the CLI's stdout listener and detached
+      // continuations: a throw there would escape to the host (or go
+      // unhandled) and leave Pi without a terminal. It ends this episode.
+      const failEpisode = (error: unknown) => {
+        if (finished) return;
+        disclose(`pi-claude-tether: ${error instanceof Error ? error.message : String(error)}`);
+        endStreamWithError(EPISODE_FAILURE, "episode_exception");
+      };
+      for (const key of ["onMessage", "onClose", "onError"] as const) {
+        const handle = sink[key] as (value: never) => void;
+        (sink as unknown as Record<string, unknown>)[key] = (value: never) => {
+          try {
+            handle.call(sink, value);
+          } catch (error) {
+            failEpisode(error);
+          }
+        };
+      }
 
       async function drainProviderFrames(): Promise<void> {
         observingFrames = true;
@@ -2028,7 +2073,14 @@ const HANDOFF_PROCESS_LOSS =
             }
             if (finished) break;
             observerQueue.shift();
-            handleAcceptedFrame(frame);
+            // Handling the accepted frame is the tether's own work, not the
+            // observer's: its failure ends the episode as such.
+            try {
+              handleAcceptedFrame(frame);
+            } catch (error: unknown) {
+              failEpisode(error);
+              break;
+            }
           }
         } catch (error: unknown) {
           endStreamWithError(
@@ -2126,7 +2178,7 @@ const HANDOFF_PROCESS_LOSS =
                 // stop reason cannot hide the failed call Pi must validate.
                 bridge.getOutput().stopReason = "toolUse";
                 finishEpisode();
-              });
+              }).catch(failEpisode);
               return;
             }
             if (live.allowHandoff) {
@@ -2386,6 +2438,10 @@ const HANDOFF_PROCESS_LOSS =
             // The drained turn's rejection is settled here, by this request,
             // before the steer starts a new Claude Code turn.
             settleRejection("steer_drain", "a steer was waiting on the tool exchange");
+            // Written first: if the CLI refuses it, the drained turn is still
+            // this episode's open turn and is accounted once by the failure.
+            live.writeSteer(queuedUsers!);
+            queuedUsers = undefined;
             sawHandoffTool = false;
             turnToolStarted = false;
             steerWritten = true;
@@ -2395,8 +2451,6 @@ const HANDOFF_PROCESS_LOSS =
             if (currentMainResult !== undefined)
               bankedMainResults = addUsage(bankedMainResults, currentMainResult);
             currentMainResult = undefined;
-            live.writeSteer(queuedUsers!);
-            queuedUsers = undefined;
             return;
           }
 
@@ -2461,7 +2515,7 @@ const HANDOFF_PROCESS_LOSS =
             live.prependDetachedMessages(receiptQueue.splice(0));
           // A natural result can win: never interrupt its already-written user.
           if (!finished && drainingForUser && !aborted) sendInterrupt(proc);
-        });
+        }).catch(failEpisode);
       } else if (mode === "turn" && !finished && !aborted) {
         awaitingTurnWrite = false;
         live.writeUser(replayPiMessages(delta));
@@ -2521,7 +2575,9 @@ const HANDOFF_PROCESS_LOSS =
         }
         settleRejection("result", notAppliedWhy());
         // Another request took the process. Until it attaches it has written
-        // nothing, so every buffered frame is the old turn's: account them all
+        // no new user turn (thinking control requests may already be written,
+        // but their replies bypass the buffer), so every buffered frame is the
+        // old turn's: account them all
         // in order (an empty notification can precede the cumulative result),
         // and the next turn on that process starts from zero.
         if (!live.attached) {

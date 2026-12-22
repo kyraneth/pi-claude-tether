@@ -25,6 +25,7 @@ vi.mock("cross-spawn", async () => {
       proc.stdin = {
         write: vi.fn(),
         end: vi.fn(() => queueMicrotask(() => proc.emit("close", 0))),
+        on: vi.fn(),
       };
       proc.exitCode = null;
       proc.killed = false;
@@ -193,7 +194,7 @@ describe("request measurement at adapter stream ingress", () => {
   it("records body-free mismatch kind, representations, lengths and hashes on the retire row", async () => {
     const proc: any = new EventEmitter();
     proc.stdout = new PassThrough();
-    proc.stdin = { write: vi.fn(), end: vi.fn() };
+    proc.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
     proc.kill = vi.fn();
     const ledger = new RequestLedger({
       piSessionId: "mismatch",
@@ -265,7 +266,7 @@ describe("request measurement at adapter stream ingress", () => {
   it("persists image header diagnostics without image bytes or unrecognized media strings", async () => {
     const proc: any = new EventEmitter();
     proc.stdout = new PassThrough();
-    proc.stdin = { write: vi.fn(), end: vi.fn() };
+    proc.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
     proc.kill = vi.fn();
     const ledger = new RequestLedger({
       piSessionId: "image-mismatch",
@@ -542,6 +543,8 @@ describe("request measurement at adapter stream ingress", () => {
           rateLimitType: "seven_day",
           resetsAt: 946684800,
           status: "allowed",
+          surpassedThreshold: 0.75,
+          overageDisabledReason: "org_level_disabled",
           body: LEAK,
         },
       },
@@ -574,7 +577,12 @@ describe("request measurement at adapter stream ingress", () => {
       all.filter(
         (row) => row.type === "rate_limit" && row.utilization === 0.42,
       ),
-    ).toHaveLength(1);
+    ).toEqual([
+      expect.objectContaining({
+        surpassedThreshold: 0.75,
+        overageDisabledReason: "org_level_disabled",
+      }),
+    ]);
     expect(all.find((row) => row.type === "process_spawn")).toMatchObject({
       toolSchemaBytes: Buffer.byteLength(schema),
       systemPromptBytes: expect.any(Number),

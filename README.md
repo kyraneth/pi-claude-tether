@@ -61,6 +61,7 @@ Use `/claude-login` for one account. Add profiles if you need to switch accounts
 | `/claude-accounts doctor` | Check the executable and profile directories. |
 | `/claude-cli` | Compare the installed version, tested range and latest version on npm. |
 | `/claude-doctor` | See client limitations and the path to the request log. |
+| `/tether-usage [pi-claude-tether] [refresh]` | Show each account's subscription allowance already read in this session: Claude Code's `/usage` report, run without a model request, and the limit windows reported during turns. The model's `provider_allowance` tool can read an account by name; see Usage and limits. |
 
 Set these optional environment variables before starting Pi.
 
@@ -82,6 +83,7 @@ Set these optional environment variables before starting Pi.
 | `PI_CLAUDE_TETHER_KEEPALIVE_MS` | Set idle time in milliseconds. By default it follows prompt-cache expiry. Use `0`, `off`, `false` or `none` to close Claude Code between turns. |
 | `PI_CLAUDE_TETHER_HANDOFF_WAIT_MS` | Set the wait for a Pi tool in milliseconds (default one hour). A timeout stops Claude Code, not the tool. |
 | `PI_CLAUDE_TETHER_HANDOFF_PROXY=0` | Reload history after tools instead of returning results to the running client. |
+| `PI_TETHER_RUNTIME_DIR` | Place the private runtime directory for tool handoffs. By default it is outside `TMPDIR`; set this only where Pi may write nowhere else. |
 | `PI_CLAUDE_TETHER_STATE_DIR` | Move quota reset records from `~/.pi/agent/pi-claude-tether/`, not login profiles or history. |
 
 ## Models
@@ -94,7 +96,7 @@ Opus 5.5 needs Claude Code 2.1.280 or newer. Fable 5.2 needs 2.1.321 or newer.
 
 **The credit check is not a spending cap.** By default, the tether fails a turn if Claude Code reports overage billing. You may already have been charged, and tools may already have run.
 
-The footer shows rate-limit notices. `/claude-accounts` shows past usage, not a live balance. Pi records input, output and cache tokens when available. Missing or inconsistent counts can leave totals unknown. Dollar amounts use Pi’s list prices, not your bill.
+The footer shows rate-limit notices. The model's `provider_allowance` tool reads an account's allowance when asked, and `/tether-usage` shows readings already taken. In a fresh session the first reading comes from the model's `provider_allowance` tool naming the account, for example `{"targets":[{"provider":"pi-claude-tether","selector":"default"}],"refresh":true}` (or another account's name); `/tether-usage` cannot name an account yet, so until a later pi-tether-core release it shows only accounts already read in that session. Every reading names the login it came from, a reading the tether cannot tie to a login is flagged, and an older reading kept beside a newer partial one is shown as last observed with its age, never as current. A window Claude Code doesn't report is unknown, not zero. `/claude-accounts` shows past usage from the request log. Pi records input, output and cache tokens when available. Missing or inconsistent counts can leave totals unknown. Dollar amounts use Pi’s list prices, not your bill.
 
 ## Privacy and terms
 
@@ -114,7 +116,7 @@ This independent extension isn’t an Anthropic product. Check your plan’s ter
 
 ## Versions
 
-**0.13.6** stops a turn that hits a subscription limit after a tool call, names the next account and asks you to continue; it also records every limit hit and counts steered turns’ usage correctly. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
+**0.14.0** reads each account's subscription allowance on demand through the `provider_allowance` tool and `/tether-usage`, runs Claude Code in its own process group so a leftover process can't hold a turn open, and keeps tool handoffs working when an agent cleans its temporary directory. [Changelog](https://github.com/kyraneth/pi-claude-tether/blob/main/CHANGELOG.md) · [Releases](https://github.com/kyraneth/pi-claude-tether/releases)
 
 Part of the Pi tether family:
 

@@ -6,12 +6,12 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     // Hermetic environment — see tests/setup-env.ts. Without it the suite
     // fails when run from a session driven by this extension itself.
-    setupFiles: ["tests/setup-env.ts"],
+    setupFiles: ["tests/setup-env.ts", "tests/setup-process-group.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "json-summary"],
       include: ["src/**/*.ts", "index.ts"],
-      exclude: ["src/mcp-schema-server.cjs"],
+      exclude: ["src/mcp-schema-server.cjs", "src/process-group-anchor.cjs"],
       thresholds: {
         lines: 92,
         functions: 92,

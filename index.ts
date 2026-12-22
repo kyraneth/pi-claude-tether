@@ -8,13 +8,20 @@
 import { getBuiltinModels as getModels } from "@earendil-works/pi-ai/providers/all";
 import { registerApiDispatch } from "pi-tether-core/register";
 import { registerTetherUsage } from "pi-tether-core/usage";
+import { registerAllowanceSurfaces } from "pi-tether-core/allowance";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { streamViaCli } from "./src/provider.js";
 import {
   validateCliPresence,
   validateCliAuth,
   killAllProcesses,
+  cliAuthStatus,
+  runUsageReport,
 } from "./src/process-manager.js";
+import {
+  createClaudeAllowance,
+  type ClaudeAllowance,
+} from "./src/allowance.js";
 import {
   DEFAULT_ACCOUNT,
   parseAccountSet,
@@ -28,6 +35,7 @@ import {
   isAccountPending,
   migrateAccountsStore,
   failoverSetting,
+  selectedAccountName,
 } from "./src/accounts.js";
 import { addStartupNotice, takeStartupNotices } from "./src/startup-notices.js";
 import {
@@ -159,7 +167,36 @@ function flushStartupNotices(ctx: unknown): void {
 }
 
 export default function (pi: ExtensionAPI) {
-  registerTetherUsage(pi, PROVIDER_ID);
+  const tetherUsage = registerTetherUsage(pi, PROVIDER_ID);
+  // Threshold and overage detail of a pushed rate-limit event.
+  /**
+   * The account whose CLI process served this session's latest attempt; an
+   * allowance query without a selector reads it. Before any turn, the
+   * session's selected account.
+   */
+  let servingAccount: string | undefined;
+  let allowance: ClaudeAllowance | undefined;
+  // The allowance reader's children belong to this extension's lifetime,
+  // registered with the reader itself: provider setup can fail and the
+  // allowance surfaces still register.
+  const allowanceStop = new AbortController();
+  pi.on("session_shutdown", () => allowanceStop.abort());
+  try {
+    allowance = createClaudeAllowance(pi, {
+      accounts: () => parseAccountSet(),
+      servingAccount: () => servingAccount ?? selectedAccountName(),
+      recordDetail: (event, data) => tetherUsage.record(event, data),
+      configDir: accountConfigDir,
+      // A login check has nothing to finish: ended outright at shutdown.
+      authStatus: (dir, stop) => cliAuthStatus(dir, stop, "SIGKILL"),
+      runUsage: runUsageReport,
+      stop: allowanceStop.signal,
+    });
+  } catch (error) {
+    addStartupNotice(
+      `Claude allowance reader unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   pi.registerCommand("claude-doctor", {
     description: "Show Claude tether route facts and the request ledger path",
     handler: async (_args, ctx) => ctx.ui.notify(routeFactsReport(), "info"),
@@ -288,6 +325,8 @@ export default function (pi: ExtensionAPI) {
     // Never change pi's active tools simply because this provider is installed.
     pi.on("session_start", async (_event: unknown, ctx: unknown) => {
       await retireAllCliProcesses("session_start");
+      // A replaced or resumed session has served nothing yet.
+      servingAccount = undefined;
       uiContext = ctx as typeof uiContext;
       restoreSessionAccount(ctx);
       lastRateLimitStatus = undefined;
@@ -327,7 +366,11 @@ export default function (pi: ExtensionAPI) {
         return { action: "stop" as const };
     });
 
-    const retireForAuth = () => retire({ type: "account_auth_or_remove" });
+    const retireForAuth = async (account: string) => {
+      // That account's allowance readings belong to the old login.
+      allowance?.accountChanged(account);
+      await retire({ type: "account_auth_or_remove" });
+    };
     const runLogin = async (
       login: Extract<ReturnType<typeof parseAccountArgs>, { action: "login" | "add" }>,
       ctx: ExtensionCommandContext,
@@ -454,7 +497,14 @@ export default function (pi: ExtensionAPI) {
           if (schema)
             return { ...schema, handoffSocket: ensureHandoffSocket() };
         },
-        onRateLimit: publishRateLimit,
+        onRateLimit: (info, account) => {
+          publishRateLimit(info, account);
+          // The label is omitted only for the single default profile.
+          allowance?.observeRateLimit(account ?? DEFAULT_ACCOUNT, info);
+        },
+        onServingAccount: (account) => {
+          servingAccount = account;
+        },
         onNotice: (message) => {
           if (uiContext?.hasUI && uiContext.ui?.notify)
             uiContext.ui.notify(message, "warning");
@@ -501,4 +551,7 @@ export default function (pi: ExtensionAPI) {
   } catch (err) {
     console.error(`[pi-claude-tether] Failed to register provider:`, err);
   }
+  // Shared /tether-usage and provider_allowance (pi-tether-core): the last
+  // synchronous step of the factory, as core requires.
+  if (allowance) registerAllowanceSurfaces(pi);
 }

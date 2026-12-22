@@ -61,6 +61,7 @@ export const UNMATCHED_CALL_MESSAGE =
   "pi could not match this tool call to an assistant tool_use block";
 
 import { ZERO_USAGE, type UsageCounts } from "./transport-usage.js";
+import { exitObservedOf } from "./process-group.js";
 
 /** What an attached episode receives. */
 export interface EpisodeSink {
@@ -272,6 +273,9 @@ export class CliProcess implements HandoffTarget {
   private retirement?: Promise<void>;
   /** Cause supplied before a forced exit can race the provider's retire call. */
   expectedExitReason?: string[];
+  /** Its input was refused: it is ending and is never reused. */
+  inputFailed = false;
+  private ending = false;
 
   /**
    * Shared across episodes: call markers whose results may arrive later,
@@ -424,6 +428,19 @@ export class CliProcess implements HandoffTarget {
     proc.on("error", (err: Error) => {
       this.sink?.onError(err);
     });
+    // A refused write (EPIPE: the CLI closed its input) arrives here, not as
+    // a child error, and the child may stay alive. The error does not say
+    // which write failed, so it decides nothing about the turn: the process
+    // is ended as if it had exited by itself, on retirement's schedule
+    // (interrupt grace, end, kill), but without retirement's effects. Its
+    // result or its close then settles the turn through the ordinary paths,
+    // with every receipt and steer confirmation still in place.
+    proc.stdin?.on("error", () => {
+      if (this.inputFailed || this.retired || !this.alive) return;
+      this.inputFailed = true;
+      this.expectedExitReason ??= ["stdin_error"];
+      this.endAfter(INTERRUPT_GRACE_MS);
+    });
     proc.on("close", (code: number | null) => {
       this.exitCode = code;
       this.handleProcClose(code);
@@ -451,7 +468,11 @@ export class CliProcess implements HandoffTarget {
     this.buffer = [...messages, ...this.buffer];
   }
 
-  /** Drain detached frames after retirement; bodies must never be republished. */
+  /**
+   * Drain frames buffered while no request was attached: after retirement,
+   * a rejected continuation and a taken-but-not-attached process alike.
+   * Their bodies must never be republished; they are for accounting only.
+   */
   takeDetachedMessages(): NdjsonMessage[] {
     const queued = this.buffer;
     this.buffer = [];
@@ -890,10 +911,26 @@ export class CliProcess implements HandoffTarget {
     const settled = new Promise<void>((resolve) => (settle = resolve));
     this.closeWaiters.push(() => settle());
 
-    // Timers, not awaits: the kill must fire from the timer callback itself
-    // so a host driving fake timers (and a wedged CLI) sees it promptly.
+    if (this.turnActive && !this.stdoutClosed) {
+      // Let the CLI persist the interrupted turn before stdin goes away.
+      sendInterrupt(this.proc);
+      this.endAfter(INTERRUPT_GRACE_MS);
+    } else {
+      this.endAfter(0);
+    }
+    return (this.retirement = settled);
+  }
+
+  /**
+   * After `delayMs`, end stdin; SIGKILL if still running after the exit
+   * grace. Timers, not awaits: the kill must fire from the timer callback
+   * itself so a host driving fake timers (and a wedged CLI) sees it promptly.
+   */
+  private endAfter(delayMs: number): void {
     const endThenKill = () => {
-      if (!this.alive) return;
+      // Once per process: a refused write and a later retirement share it.
+      if (!this.alive || this.ending) return;
+      this.ending = true;
       try {
         this.proc.stdin?.end();
       } catch {
@@ -905,16 +942,10 @@ export class CliProcess implements HandoffTarget {
       killTimer.unref?.();
       this.closeWaiters.push(() => clearTimeout(killTimer));
     };
-    if (this.turnActive && !this.stdoutClosed) {
-      // Let the CLI persist the interrupted turn before stdin goes away.
-      sendInterrupt(this.proc);
-      const graceTimer = setTimeout(endThenKill, INTERRUPT_GRACE_MS);
-      graceTimer.unref?.();
-      this.closeWaiters.push(() => clearTimeout(graceTimer));
-    } else {
-      endThenKill();
-    }
-    return (this.retirement = settled);
+    if (delayMs === 0) return endThenKill();
+    const graceTimer = setTimeout(endThenKill, delayMs);
+    graceTimer.unref?.();
+    this.closeWaiters.push(() => clearTimeout(graceTimer));
   }
 
   private waitClosed(): Promise<void> {
@@ -1013,7 +1044,7 @@ export class CliProcess implements HandoffTarget {
       this.retired = true;
       this.ledger?.retire(this.expectedExitReason ?? ["process_exit"]);
     }
-    this.ledger?.exit(code);
+    this.ledger?.exit(code, exitObservedOf(this.proc));
     removeSessionMcpConfig(this.cliSessionId);
     this.alive = false;
     this.turnActive = false;
@@ -1072,6 +1103,9 @@ export function takeParkedCliProcess(
   parked.delete(piSessionId);
   cli.clearIdleTimer();
   if (!cli.alive || cli.retired) return undefined;
+  // Refused input rules out a new user turn, not the open one: a turn still
+  // in flight (a tool handoff) is the only owner of its result and spend.
+  if (cli.inputFailed && !cli.turnActive) return undefined;
   return cli;
 }
 

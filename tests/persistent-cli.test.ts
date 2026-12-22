@@ -25,7 +25,7 @@ vi.mock("cross-spawn", async () => {
     spawn: vi.fn(() => cliProbe("2.1.263 (Claude Code)")),
     default: vi.fn(() => {
       const proc = new EventEmitter();
-      const stdin = { write: vi.fn(), end: vi.fn() };
+      const stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
       const stdout = new PassThrough();
       const stderr = new EventEmitter();
       (proc as any).stdin = stdin;
@@ -1191,6 +1191,79 @@ describe("persistent CLI process", () => {
       expect(
         written(proc).filter((w) => JSON.parse(w).type === "user"),
       ).toHaveLength(2);
+    });
+
+    it.each(["in one batch", "in separate batches"])("a failed steer write after a confirmed handoff (echo and drain %s) ends the request with an error, accounting all of its spend", async (batching) => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (e: unknown) => unhandled.push(e);
+      process.on("unhandledRejection", onUnhandled);
+      process.on("uncaughtException", onUnhandled);
+      try {
+        const ctx = { messages: [{ role: "user", content: "steer write" }] };
+        streamViaCli(model, ctx, opts("steer-write") as any);
+        await vi.advanceTimersByTimeAsync(0);
+        const proc = procAt(0);
+        proc.stdout.write(
+          startCycle({ input_tokens: 7 }) +
+            handoffToolUse("w", "mcp__custom-tools__x", {}) +
+            endCycle("tool_use"),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const answers: HandoffResult[] = [];
+        dispatchRawHandoffCall(cliIdOf(0), {
+          toolUseId: "w",
+          name: "x",
+          arguments: {},
+          respond: (r) => answers.push(r),
+        });
+        streamViaCli(
+          model,
+          {
+            messages: [
+              ...ctx.messages,
+              doneOf(0).message,
+              { role: "toolResult", toolCallId: "w", toolName: "x", content: [{ type: "text", text: "body" }] },
+              { role: "user", content: "steer that fails" },
+            ],
+          },
+          opts("steer-write") as any,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(answers).toHaveLength(1);
+        const write = proc.stdin.write as any;
+        const original = write.getMockImplementation();
+        write.mockImplementation((chunk: unknown, ...rest: unknown[]) => {
+          if (String(chunk).includes("steer that fails")) throw new Error("EPIPE");
+          return original ? original(chunk, ...rest) : true;
+        });
+        const echo = line({
+          type: "user",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "w", content: answers[0].content }] },
+        });
+        if (batching === "in separate batches") {
+          proc.stdout.write(echo);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        proc.stdout.write(
+          (batching === "in one batch" ? echo : "") +
+            result({
+              subtype: "error_during_execution",
+              is_error: true,
+              usage: { input_tokens: 10, output_tokens: 5 },
+            }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const events = MockStream.mock.instances[1]._events;
+        const terminals = events.filter((e: any) => e.type === "done" || e.type === "error");
+        expect(terminals).toHaveLength(1);
+        expect(terminals[0].type).toBe("error");
+        expect(unhandled).toEqual([]);
+        // The first call delivered 7 input; the drain's cumulative 10 leaves 3 for this one.
+        expect(terminals[0].error.usage.input).toBe(3);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+        process.off("uncaughtException", onUnhandled);
+      }
     });
 
     it.each(["missing", "wrong-body", "wrong-error"])(

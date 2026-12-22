@@ -17,7 +17,7 @@ vi.mock("cross-spawn", async () => {
     spawn: vi.fn(() => cliProbe("2.1.263 (Claude Code)")),
     default: vi.fn(() => {
       const proc = new EventEmitter();
-      const stdin = { write: vi.fn(), end: vi.fn() };
+      const stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
       const stdout = new PassThrough();
       const stderr = new EventEmitter();
       (proc as any).stdin = stdin;
@@ -410,7 +410,10 @@ describe("persistent CLI process", () => {
     proc.stdout.write(startCycle({cache_creation:{ephemeral_1h_input_tokens:25}})+endCycle("end_turn")+startCycle(billed(50,0))+text("ok")+endCycle("end_turn"));
     proc.stdout.end();await finishOld(proc);
     const m=err(0);
-    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,total:null}});
+    // pi-tether-core 0.1.5: unknown writes keep a priced lower bound, flagged partial.
+    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,partial:true}});
+    expect(m.usage.cost.total).toBeGreaterThan(0);
+    expect(m.usage.transport.reason).toMatch(/list price is partial \(lower bound\): missing counters or rates for .*cacheWrite/);
     expect(m.usage.cacheWrite1h).toBeUndefined();
     expect(coverage(m)).toMatchObject({
       coveredWrites:50,knownLongWrites:0,splitWithoutWriteTotal:1,unattributedLongWrites:25,
@@ -440,7 +443,10 @@ describe("persistent CLI process", () => {
     proc.stdout.write(startCycle(billed(50,10))+endCycle("end_turn")+startCycle({input_tokens:1})+text("ok")+endCycle("end_turn"));
     proc.stdout.end();await finishOld(proc);
     const m=err(0);
-    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,total:null}});
+    // pi-tether-core 0.1.5: unknown writes keep a priced lower bound, flagged partial.
+    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,partial:true}});
+    expect(m.usage.cost.total).toBeGreaterThan(0);
+    expect(m.usage.transport.reason).toMatch(/list price is partial \(lower bound\): missing counters or rates for .*cacheWrite/);
     expect(coverage(m)).toMatchObject({cacheWrite:null,coveredWrites:50,unclassifiedWrites:null,splitWithoutWriteTotal:0});
  });
  it("the answer's 1h never exceeds a lower reconciled write total",()=>{
@@ -478,7 +484,10 @@ describe("persistent CLI process", () => {
     const proc=await spawnOne();proc.stdout.write(quota(billed(30,0))); await tick();
     procAt(1).stdout.write(startCycle({cache_creation:{ephemeral_1h_input_tokens:25}})+text("ok")+endCycle("end_turn")+result());await tick();
     const m=doneOf(0).message;
-    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,total:null}});
+    // pi-tether-core 0.1.5: unknown writes keep a priced lower bound, flagged partial.
+    expect(m.usage).toMatchObject({cacheWrite:null,cost:{cacheWrite:null,partial:true}});
+    expect(m.usage.cost.total).toBeGreaterThan(0);
+    expect(m.usage.transport.reason).toMatch(/list price is partial \(lower bound\): missing counters or rates for .*cacheWrite/);
     expect(m.usage.cacheWrite1h).toBeUndefined();
     expect(coverage(m)).toMatchObject({
       coveredWrites:30,knownLongWrites:0,splitWithoutWriteTotal:1,unattributedLongWrites:25,

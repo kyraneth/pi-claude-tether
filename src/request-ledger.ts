@@ -4,6 +4,7 @@ import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { packageLedgerDir } from "./data-dir.js";
+import { OVERAGE_DISABLED_REASONS, OVERAGE_STATUSES, RATE_LIMIT_TYPES, knownCode } from "./rate-limit.js";
 import type { ReceiptImageDerivative, ReceiptImageHeader } from "./receipt-image.js";
 import type { ErrorTruncation } from "./receipt-error.js";
 import type { ReimportDegradation } from "./pi-context.js";
@@ -159,7 +160,12 @@ export class RequestLedger {
       piSessionId: string | undefined;
       cliSessionId: string;
       requestedModel: string;
+      /** The CLI's pid; may arrive after construction (see notePid). */
       pid: number | undefined;
+      /** The process-group anchor's pid, when the CLI runs under one. */
+      anchorPid?: number;
+      /** The anchor's sentinel; may arrive after construction (see notePid). */
+      sentinelPid?: number;
       spawnCause: string[];
       systemPromptBytes: number;
       toolSchemaBytes: number | null;
@@ -189,10 +195,22 @@ export class RequestLedger {
       this.metadata.account !== undefined
         ? { account: this.metadata.account }
         : {};
+    // The anchor's pid rides every row when the CLI runs under one; without
+    // an anchor the rows keep their exact prior shape.
+    const anchor =
+      this.metadata.anchorPid !== undefined
+        ? { anchorPid: this.metadata.anchorPid }
+        : {};
+    const sentinel =
+      this.metadata.sentinelPid !== undefined
+        ? { sentinelPid: this.metadata.sentinelPid }
+        : {};
     append({
       type,
       processId: this.processId,
       pid: this.metadata.pid ?? null,
+      ...anchor,
+      ...sentinel,
       piSessionId: this.metadata.piSessionId ?? null,
       cliSessionId: this.metadata.cliSessionId,
       requestedModel: this.metadata.requestedModel,
@@ -202,6 +220,12 @@ export class RequestLedger {
       ...account,
       ...fields,
     });
+  }
+
+  /** The CLI's pid, once its anchor reports it. Later rows carry it. */
+  notePid(pid: number | undefined, sentinelPid?: number): void {
+    if (pid !== undefined) this.metadata.pid = pid;
+    if (sentinelPid !== undefined) this.metadata.sentinelPid = sentinelPid;
   }
 
   beginEpisode(mode: EpisodeMode): void {
@@ -284,9 +308,10 @@ export class RequestLedger {
   runtimeDirRemoved(trigger: string): void {
     this.record("runtime_dir_removed", { trigger });
   }
-  exit(code: number | null): void {
+  /** `observed: false`: the CLI's own exit was not seen (group force-killed or anchor lost), so code is unknown. */
+  exit(code: number | null, observed = true): void {
     this.flushDetached();
-    this.record("process_exit", { exitCode: code });
+    this.record("process_exit", observed ? { exitCode: code } : { exitCode: code, exitObserved: false });
   }
 
   /** One subscription-quota rejection per CLI turn, and what became of the turn. */
@@ -367,10 +392,14 @@ export class RequestLedger {
       const info = msg.rate_limit_info;
       this.measurement("rate_limit", {
         utilization: number(info?.utilization),
-        windowType: string(info?.rateLimitType),
+        windowType: knownCode(info?.rateLimitType, RATE_LIMIT_TYPES),
         resetsAt: number(info?.resetsAt),
-        status: string(info?.status),
-        overageStatus: string(info?.overageStatus),
+        status: knownCode(info?.status, OVERAGE_STATUSES),
+        overageStatus: knownCode(info?.overageStatus, OVERAGE_STATUSES),
+        // Kept at the original event: the highest warning threshold
+        // passed, as the CLI's fraction of the limit, and why overage is off.
+        surpassedThreshold: number(info?.surpassedThreshold),
+        overageDisabledReason: knownCode(info?.overageDisabledReason, OVERAGE_DISABLED_REASONS),
         isUsingOverage:
           typeof info?.isUsingOverage === "boolean"
             ? info.isUsingOverage

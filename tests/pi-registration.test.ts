@@ -3,6 +3,8 @@ vi.mock("../src/process-manager", () => ({
   validateCliPresence: vi.fn(),
   validateCliAuth: vi.fn(),
   killAllProcesses: vi.fn(),
+  cliAuthStatus: vi.fn(async () => ({ loggedIn: true, email: "a@example.test" })),
+  runUsageReport: vi.fn(async () => ({ stdout: "", exitCode: 0 })),
 }));
 vi.mock("../src/provider", () => ({ streamViaCli: vi.fn() }));
 vi.mock("../src/cli-process", () => ({ retireAllCliProcesses: vi.fn() }));
@@ -43,6 +45,61 @@ import { RequestLedger } from "../src/request-ledger";
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+function eventBus() {
+  const handlers = new Map<string, Set<(data: unknown) => void>>();
+  return {
+    emit(channel: string, data: unknown) {
+      for (const handler of handlers.get(channel) ?? []) handler(data);
+    },
+    on(channel: string, handler: (data: unknown) => void) {
+      if (!handlers.has(channel)) handlers.set(channel, new Set());
+      handlers.get(channel)!.add(handler);
+      return () => handlers.get(channel)!.delete(handler);
+    },
+  };
+}
+
+describe("allowance surfaces", () => {
+  it("offers a Claude reader and registers /tether-usage and provider_allowance last", async () => {
+    const pi = {
+      on: vi.fn(),
+      events: eventBus(),
+      registerProvider: vi.fn(),
+      registerCommand: vi.fn(),
+      registerTool: vi.fn(),
+      appendEntry: vi.fn(),
+    };
+    register(pi as any);
+    const commands = pi.registerCommand.mock.calls.map((call) => call[0]);
+    expect(commands.at(-1)).toBe("tether-usage");
+    expect(pi.registerTool.mock.calls.map((call) => call[0].name)).toEqual(["provider_allowance"]);
+    const { queryAllowance } = await import("pi-tether-core/allowance");
+    const { results, missing, conflicts } = await queryAllowance(pi as any, {
+      targets: [{ provider: "pi-claude-tether" }],
+    });
+    expect(missing).toEqual([]);
+    expect(conflicts).toEqual([]);
+    expect(results).toHaveLength(1);
+  });
+
+  it("passes the serving account and every rate-limit event to the reader", () => {
+    const pi = {
+      on: vi.fn(),
+      events: eventBus(),
+      registerProvider: vi.fn(),
+      registerCommand: vi.fn(),
+      registerTool: vi.fn(),
+      appendEntry: vi.fn(),
+    };
+    register(pi as any);
+    const stream = pi.registerProvider.mock.calls[0][1].streamSimple;
+    stream({}, { systemPrompt: "pi", messages: [], tools: [] }, {});
+    const options = vi.mocked(streamViaCli).mock.calls.at(-1)![2]!;
+    expect(typeof options.onServingAccount).toBe("function");
+    expect(() => options.onRateLimit?.({ status: "allowed", rateLimitType: "five_hour" })).not.toThrow();
+  });
 });
 
 describe("pi ownership at registration", () => {
